@@ -19677,7 +19677,7 @@ function date4(params) {
 import os3 from "node:os";
 
 // ../../packages/shared/src/schemas/core.ts
-var CONTRACT_VERSION = "1.73.0";
+var CONTRACT_VERSION = "1.78.0";
 var SOURCE_PROVIDERS = ["salesforce", "codebase", "postgres", "notion", "website", "granola"];
 var SourceProviderSchema = external_exports.enum(SOURCE_PROVIDERS);
 var SOURCE_SCOPES = ["organization", "workspace", "either"];
@@ -22707,7 +22707,7 @@ var CreateApiKeyResponseSchema = external_exports.strictObject({
   secret: external_exports.string()
 });
 var ApiKeyListResponseSchema = external_exports.strictObject({ items: external_exports.array(ApiKeySchema) });
-var SERVICE_KEY_SCOPES = ["read", "automations", "events"];
+var SERVICE_KEY_SCOPES = ["read", "automations", "events", "outbound"];
 var ServiceKeySchema = external_exports.strictObject({
   id: external_exports.string(),
   name: external_exports.string(),
@@ -22720,7 +22720,9 @@ var ServiceKeySchema = external_exports.strictObject({
 var CreateServiceKeyRequestSchema = external_exports.strictObject({
   name: external_exports.string().trim().min(1).max(80),
   role: external_exports.enum(["viewer", "operator"]).default("operator").describe("What the key may do; it can never be an admin."),
-  scopes: external_exports.array(external_exports.enum(SERVICE_KEY_SCOPES)).min(1).max(SERVICE_KEY_SCOPES.length).describe("read: any GET. automations: change, run and cancel automations. events: send events.")
+  scopes: external_exports.array(external_exports.enum(SERVICE_KEY_SCOPES)).min(1).max(SERVICE_KEY_SCOPES.length).describe(
+    "read: any GET. automations: change, run and cancel automations. events: send events. outbound: report outbound batches."
+  )
 });
 var CreateServiceKeyResponseSchema = external_exports.strictObject({
   key: ServiceKeySchema,
@@ -23657,6 +23659,349 @@ var VoiceprintStatusResponseSchema = external_exports.strictObject({
 var VoiceReadingQuerySchema = external_exports.strictObject({ durationMs: external_exports.coerce.number().int().min(1).max(6e5) });
 var VoiceReadingResponseSchema = external_exports.strictObject({ voiceprint: VoiceprintSchema });
 var DeleteVoiceprintResponseSchema = external_exports.strictObject({ removed: external_exports.number().int().min(0) });
+
+// ../../packages/shared/src/outbound.ts
+var OUTBOUND_DECISIONS = ["enrol", "hold", "wait", "skip"];
+var OUTBOUND_RELEASE_STATES = ["pending", "released", "rejected"];
+var OUTBOUND_ROWS_PER_REQUEST = 500;
+var OUTBOUND_EVENTS_PER_REQUEST = 1e3;
+var OUTBOUND_KEPT_OUT = ["person_hold", "needs_person"];
+var short2 = (max) => external_exports.string().max(max);
+var DateOnlySchema = external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+var CountsSchema = external_exports.record(short2(200), CountSchema);
+var OutboundPlanHashSchema = external_exports.string().regex(/^[a-f0-9]{12,64}$/);
+var OutboundPlayNameSchema = external_exports.string().regex(/^[a-z0-9][a-z0-9_-]{0,79}$/);
+var OutboundFindingSchema = external_exports.strictObject({
+  id: IdSchema,
+  kind: short2(80),
+  text: short2(1e3),
+  facts: external_exports.record(short2(80), external_exports.union([external_exports.string().max(1e3), external_exports.number().finite(), external_exports.boolean(), external_exports.null()])),
+  evidence: external_exports.array(short2(2e3)).max(20)
+});
+var OutboundRowInputSchema = external_exports.strictObject({
+  contactId: IdSchema,
+  accountId: short2(200),
+  person: external_exports.strictObject({ firstName: short2(200), lastName: short2(200), title: short2(300), email: short2(320) }),
+  company: external_exports.strictObject({ name: short2(300), domain: short2(253) }),
+  country: short2(100),
+  decision: external_exports.enum(OUTBOUND_DECISIONS),
+  /** Why the contact is held, waiting or skipped; empty for one the plan enrols. */
+  reason: short2(500),
+  sequenceId: short2(200),
+  sequenceName: short2(300),
+  mailboxId: short2(200),
+  strength: external_exports.number().min(0).max(1),
+  /** The sales tool's fields the engine would write, by field name. */
+  fields: external_exports.record(short2(100), short2(2e3)),
+  findings: external_exports.array(OutboundFindingSchema).max(12),
+  /** Set when this contact stays out of every plan until a person clears them; null for every other reason. */
+  keptOut: external_exports.enum(OUTBOUND_KEPT_OUT).nullable().default(null)
+});
+var OutboundClearanceSchema = external_exports.strictObject({
+  id: IdSchema,
+  contactId: IdSchema,
+  by: IdSchema,
+  byName: external_exports.string().nullable(),
+  reason: short2(500),
+  at: TimestampSchema
+});
+var ClearOutboundContactRequestSchema = external_exports.strictObject({
+  contactId: IdSchema,
+  reason: external_exports.string().trim().max(500).default("")
+});
+var OutboundSequenceStatsSchema = external_exports.strictObject({
+  delivered: CountSchema,
+  replied: CountSchema,
+  bounced: CountSchema
+});
+var OutboundEmailSchema = external_exports.strictObject({
+  subject: short2(500),
+  body: external_exports.array(short2(4e3)).max(40),
+  /** Null when the sales tool has not counted this version, or the engine has not read it. */
+  stats: OutboundSequenceStatsSchema.nullable().default(null)
+});
+var OutboundSequenceStepSchema = external_exports.strictObject({
+  waitDays: CountSchema,
+  /** A step either starts a thread or replies in the one before it. */
+  thread: external_exports.enum(["new", "reply"]),
+  /** More than one variant is the sales tool's own A/B test. A step that is not an email has none. */
+  variants: external_exports.array(OutboundEmailSchema).max(6),
+  /** `email`, or the sales tool's name for a step that is not one (a call, a task). */
+  kind: short2(60).default("email"),
+  /** The wait as the sales tool states it when it is not whole days ("4 hours"); empty otherwise. */
+  wait: short2(40).default(""),
+  /** The sales tool's note on the step; empty for none. */
+  note: short2(1e3).default("")
+});
+var OUTBOUND_SEQUENCE_STATES = ["draft", "off", "on"];
+var OutboundSequenceSchema = external_exports.strictObject({
+  name: short2(300),
+  /** Hash of the sequence file the sequence was created from; empty for one written in the sales tool. */
+  hash: short2(64),
+  /** The last line of every email that starts a thread; empty when it is part of the body already. */
+  optOut: short2(1e3),
+  /** Empty when the engine could not read the emails; `unread` then says why. */
+  steps: external_exports.array(OutboundSequenceStepSchema).max(12),
+  /** Who wrote the emails: a sequence file of the engine, or a person in the sales tool. */
+  origin: external_exports.enum(["file", "sales_tool"]).default("file"),
+  /** `draft` is a file not created in the sales tool yet. Null when the engine has not read the sequence there. */
+  state: external_exports.enum(OUTBOUND_SEQUENCE_STATES).nullable().default(null),
+  /** Contacts in the sequence now; null when not read. */
+  people: CountSchema.nullable().default(null),
+  stats: OutboundSequenceStatsSchema.nullable().default(null),
+  /** When the engine read the sequence in the sales tool; null for a file it has not looked up there. */
+  readAt: TimestampSchema.nullable().default(null),
+  /** Why the emails are not here, in the engine's words; empty when they are. */
+  unread: short2(500).default(""),
+  /** Another sequence won the test, so the engine adds nobody new to this one; the people in it finish. */
+  retired: external_exports.boolean().default(false)
+});
+var OUTBOUND_VERDICT_KINDS = [
+  "unknown",
+  "one_sequence",
+  "too_early",
+  "no_winner_yet",
+  "no_difference",
+  "winner"
+];
+var OutboundVerdictSchema = external_exports.strictObject({
+  /** 1 for the first comparison; one more each time a new sequence is set against a winner. */
+  round: CountSchema,
+  kind: external_exports.enum(OUTBOUND_VERDICT_KINDS),
+  /** The verdict in the engine's words. */
+  text: short2(800),
+  /** The winner, or the sequence in front; empty when none is. */
+  leader: short2(300),
+  /** The earlier winner this round compares against; empty in the first round. */
+  control: short2(300),
+  /** How sure the lead is not chance, 0 to 1; null when it was not worked out. */
+  sure: external_exports.number().min(0).max(1).nullable(),
+  /** How sure the play asks the engine to be before it names a winner. */
+  required: external_exports.number().min(0).max(1),
+  /** When the winner was recorded; null without one. */
+  declaredAt: TimestampSchema.nullable(),
+  /** Emails still to be delivered across the sequences before they are compared; 0 when none are. */
+  moreDeliveredNeeded: CountSchema
+});
+var OutboundSupplySchema = external_exports.strictObject({
+  /** New people the play means to add each send day; 0 when it sets no target. */
+  target: CountSchema,
+  /** People with nothing against them and a current finding. */
+  ready: CountSchema,
+  /** New people the mailboxes can take today, by the caps the sales tool gives them. */
+  room: CountSchema,
+  /** Send days the ready people last at the target; null without a target. */
+  days: external_exports.number().nonnegative().nullable(),
+  /** Send days of ready people the play wants on hand. */
+  minDays: CountSchema,
+  /** People who can be emailed and have no current finding. */
+  waitingOnAFinding: CountSchema,
+  /** What is short, in the engine's words; empty when nothing is. */
+  warnings: external_exports.array(short2(800)).max(6)
+});
+var OUTBOUND_PLAY_STAGES = ["planned", "running"];
+var OutboundPlayRecordInputSchema = external_exports.strictObject({
+  name: OutboundPlayNameSchema,
+  /** Hash of the play definition. */
+  hash: short2(64),
+  about: short2(1e3),
+  stage: external_exports.enum(OUTBOUND_PLAY_STAGES),
+  audience: external_exports.strictObject({
+    /** How many are in the audience; null when nobody has counted them. */
+    size: CountSchema.nullable(),
+    /** What the size counts: people, or brands when no people have been found for them yet. */
+    unit: short2(40).default("people"),
+    /** What was counted: a list in the sales tool, or a file. Empty when nothing was. */
+    countedFrom: short2(300)
+  }),
+  /** What stands between this play and sending, most blocking first; empty when nothing does. */
+  missing: external_exports.array(short2(300)).max(30),
+  /** Emails one sequence or version needs delivered before its result is compared; 0 when the play sets none. */
+  armSize: CountSchema,
+  sequences: external_exports.array(OutboundSequenceSchema).max(20),
+  /** Null for a planned play, and for one whose sales tool the engine has not read. */
+  verdict: OutboundVerdictSchema.nullable().default(null),
+  supply: OutboundSupplySchema.nullable().default(null)
+});
+var ReportOutboundPlaysRequestSchema = external_exports.strictObject({
+  plays: external_exports.array(OutboundPlayRecordInputSchema).min(1).max(20)
+});
+var OutboundPlayRecordSchema = OutboundPlayRecordInputSchema.extend({
+  reportedAt: TimestampSchema,
+  /** How many batches this play has reported. */
+  batches: CountSchema
+});
+var OutboundPlayListResponseSchema = external_exports.strictObject({ items: external_exports.array(OutboundPlayRecordSchema) });
+var OutboundHoldSchema = external_exports.strictObject({
+  by: IdSchema,
+  byName: external_exports.string().nullable(),
+  reason: short2(500),
+  at: TimestampSchema
+});
+var OutboundRowSchema = OutboundRowInputSchema.extend({
+  /** Set when a person held this row on a pending batch. The engine leaves a held row out. */
+  hold: OutboundHoldSchema.nullable(),
+  /**
+   * The last thing the engine reported about this contact under this plan: pushed, enrolled, confirmed, skipped,
+   * failed, missing, replied, bounced or spam_blocked, with the engine's detail. Null when it has reported nothing.
+   */
+  outcome: external_exports.strictObject({ action: short2(60), at: TimestampSchema, detail: short2(1e3) }).nullable(),
+  /** The newest clearance of this contact made after this batch was reported; the engine applies it at its next run. */
+  clearance: OutboundClearanceSchema.nullable()
+});
+var OutboundMailboxSchema = external_exports.strictObject({
+  id: short2(200),
+  email: short2(320),
+  cap: CountSchema,
+  reserved: CountSchema,
+  planned: CountSchema,
+  left: CountSchema
+});
+var OutboundSummarySchema = external_exports.strictObject({
+  audience: CountSchema,
+  withoutAFinding: CountSchema,
+  enrol: CountSchema,
+  enrolAccounts: CountSchema,
+  /** New contacts allowed today by the play's ramp; 0 when there is no limit. */
+  limit: CountSchema,
+  /** Why the play is paused; empty when it is not. */
+  paused: short2(500),
+  inCanada: CountSchema,
+  /** Contacts not enrolled, by decision and reason. */
+  other: CountsSchema,
+  bySequence: CountsSchema,
+  sequenceSizes: CountsSchema,
+  mailboxes: external_exports.array(OutboundMailboxSchema).max(50)
+});
+var OutboundHealthSchema = external_exports.strictObject({
+  at: TimestampSchema,
+  windowDays: CountSchema,
+  sent: CountSchema,
+  bounced: CountSchema,
+  spamBlocked: CountSchema,
+  replied: CountSchema
+});
+var OutboundCostsSchema = external_exports.strictObject({
+  usd: external_exports.number().nonnegative().optional(),
+  credits: external_exports.number().nonnegative().optional()
+});
+var OutboundPlaySchema = external_exports.strictObject({
+  name: OutboundPlayNameSchema,
+  /** Hash of the play definition the plan was made from. */
+  hash: short2(64),
+  about: short2(1e3),
+  /** The Slack channel the daily digest goes to; empty for none. The bot must be in it. */
+  slackChannel: short2(80)
+});
+var ReportOutboundBatchRequestSchema = external_exports.strictObject({
+  play: OutboundPlaySchema,
+  date: DateOnlySchema,
+  /** False when the engine would refuse to act on this plan itself; such a batch cannot be released. */
+  approvable: external_exports.boolean(),
+  notApprovableBecause: external_exports.array(short2(500)).max(20),
+  summary: OutboundSummarySchema,
+  health: OutboundHealthSchema.nullable(),
+  costs: OutboundCostsSchema.nullable(),
+  /** How many rows the whole batch has, across every request that reports it. */
+  rowsTotal: CountSchema.max(2e4),
+  rows: external_exports.array(OutboundRowInputSchema).max(OUTBOUND_ROWS_PER_REQUEST),
+  /** The emails of the play's sequences as the plan was made with them; empty when the engine has none. */
+  sequences: external_exports.array(OutboundSequenceSchema).max(20).default([])
+});
+var OutboundBatchSchema = external_exports.strictObject({
+  planHash: OutboundPlanHashSchema,
+  play: OutboundPlaySchema,
+  date: DateOnlySchema,
+  approvable: external_exports.boolean(),
+  notApprovableBecause: external_exports.array(external_exports.string()),
+  summary: OutboundSummarySchema,
+  health: OutboundHealthSchema.nullable(),
+  costs: OutboundCostsSchema.nullable(),
+  rowsTotal: CountSchema,
+  rowsStored: CountSchema,
+  /** Undecided and not acted on, and a newer batch of the same play was reported after it: nothing is left to release. */
+  superseded: external_exports.boolean(),
+  release: external_exports.strictObject({
+    state: external_exports.enum(OUTBOUND_RELEASE_STATES),
+    by: IdSchema.nullable(),
+    /** The name of the person who decided, when the directory knows it. */
+    byName: external_exports.string().nullable(),
+    at: TimestampSchema.nullable(),
+    reason: external_exports.string()
+  }),
+  /** The rows a person held on this batch, with who and why. The engine reads these and leaves the contacts out. */
+  holds: external_exports.array(OutboundHoldSchema.extend({ contactId: IdSchema })),
+  /** What the engine reported doing under this plan, by action (pushed, enrolled, confirmed, skipped, failed, held). */
+  events: CountsSchema,
+  firstReportedAt: TimestampSchema,
+  reportedAt: TimestampSchema
+});
+var OutboundBatchesQuerySchema = external_exports.strictObject({
+  play: OutboundPlayNameSchema.optional(),
+  limit: external_exports.coerce.number().int().min(1).max(100).default(30)
+});
+var OutboundBatchListResponseSchema = external_exports.strictObject({
+  items: external_exports.array(OutboundBatchSchema),
+  /** When any engine last reported to this workspace; null when none has. */
+  lastReportedAt: TimestampSchema.nullable()
+});
+var OutboundBatchRowsQuerySchema = external_exports.strictObject({
+  decision: external_exports.enum(OUTBOUND_DECISIONS).optional(),
+  limit: external_exports.coerce.number().int().min(1).max(500).default(200),
+  offset: external_exports.coerce.number().int().min(0).default(0)
+});
+var OutboundBatchDetailResponseSchema = external_exports.strictObject({
+  batch: OutboundBatchSchema,
+  /** The emails of the batch's sequences, where the engine reported them. */
+  sequences: external_exports.array(OutboundSequenceSchema),
+  rows: external_exports.array(OutboundRowSchema),
+  /** The offset of the next page of rows, or null at the end. */
+  nextOffset: CountSchema.nullable()
+});
+var ReleaseOutboundBatchRequestSchema = external_exports.strictObject({
+  state: external_exports.enum(["released", "rejected"]),
+  reason: external_exports.string().trim().max(500).default("")
+});
+var HoldOutboundRowRequestSchema = external_exports.strictObject({ reason: external_exports.string().trim().min(1).max(500) });
+var OutboundPlayPeopleResponseSchema = external_exports.strictObject({
+  /** Rows a person held on a batch of this play and nobody has cleared since. */
+  holds: external_exports.array(OutboundHoldSchema.extend({ contactId: IdSchema, planHash: OutboundPlanHashSchema })),
+  clearances: external_exports.array(OutboundClearanceSchema)
+});
+var OutboundSlackChannelIdSchema = external_exports.string().regex(/^[CG][A-Z0-9]{8,12}$/);
+var OutboundPlaySettingsSchema = external_exports.strictObject({
+  play: OutboundPlayNameSchema,
+  slackChannelId: OutboundSlackChannelIdSchema.nullable(),
+  setBy: IdSchema.nullable(),
+  setByName: external_exports.string().nullable(),
+  setAt: TimestampSchema.nullable(),
+  /** Whether this workspace has Slack connected, so a post can be made at all. */
+  slackConnected: external_exports.boolean()
+});
+var SetOutboundPlaySettingsRequestSchema = external_exports.strictObject({
+  slackChannelId: OutboundSlackChannelIdSchema.nullable()
+});
+var OutboundSlackTestResponseSchema = external_exports.strictObject({
+  channelId: OutboundSlackChannelIdSchema,
+  postedAt: TimestampSchema
+});
+var OutboundEventSchema = external_exports.strictObject({
+  seq: external_exports.number().int().min(1),
+  id: short2(64).min(8),
+  action: short2(60).min(1),
+  at: TimestampSchema,
+  planHash: OutboundPlanHashSchema.nullable(),
+  contactId: IdSchema.nullable(),
+  detail: short2(1e3)
+});
+var ReportOutboundEventsRequestSchema = external_exports.strictObject({
+  events: external_exports.array(OutboundEventSchema).min(1).max(OUTBOUND_EVENTS_PER_REQUEST)
+});
+var ReportOutboundEventsResponseSchema = external_exports.strictObject({
+  stored: CountSchema,
+  /** The highest position plum holds for this play. The engine sends only later events next time. */
+  ackedSeq: CountSchema
+});
 
 // src/config.ts
 import fs from "node:fs";
