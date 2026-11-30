@@ -19677,7 +19677,7 @@ function date4(params) {
 }
 
 // ../../packages/shared/src/schemas/core.ts
-var CONTRACT_VERSION = "1.78.0";
+var CONTRACT_VERSION = "1.79.0";
 var SOURCE_PROVIDERS = ["salesforce", "codebase", "postgres", "notion", "website", "granola"];
 var SourceProviderSchema = external_exports.enum(SOURCE_PROVIDERS);
 var SOURCE_SCOPES = ["organization", "workspace", "either"];
@@ -23825,6 +23825,218 @@ var ReportOutboundEventsResponseSchema = external_exports.strictObject({
   stored: CountSchema,
   /** The highest position plum holds for this play. The engine sends only later events next time. */
   ackedSeq: CountSchema
+});
+
+// ../../packages/shared/src/outbound-sourcing.ts
+var OUTBOUND_SOURCING_STAGES = [
+  "pull_people",
+  "company_check",
+  "score",
+  "start_date",
+  "email",
+  "verify",
+  "screens",
+  "finding",
+  "apollo_add"
+];
+var OUTBOUND_PRICE_UNITS = ["person", "company", "brand"];
+var OUTBOUND_SOURCE_RUN_STATES = [
+  "counting",
+  "awaiting_release",
+  "released",
+  "rejected",
+  "expired",
+  "running",
+  "done",
+  "stopped",
+  "failed"
+];
+var OUTBOUND_SEARCH_FORBIDDEN_KEYS = ["size", "limit", "page", "per_page"];
+var short3 = (max) => external_exports.string().max(max);
+var DateOnlySchema2 = external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+var UsdSchema = external_exports.number().finite().nonnegative().max(1e9).refine((value) => Math.abs(value * 1e6 - Math.round(value * 1e6)) < 1e-3, "At most six decimal places.");
+var OutboundAudienceNameSchema = OutboundPlayNameSchema;
+var OutboundSourceRunIdSchema = external_exports.string().regex(/^src_[A-Za-z0-9-]{8,64}$/);
+var OutboundStagePriceSchema = external_exports.strictObject({
+  usd: UsdSchema,
+  unit: external_exports.enum(OUTBOUND_PRICE_UNITS),
+  /** Units of this stage for each person who reaches it: 1 for a person stage, about 0.4 for a company check. */
+  unitsPerPerson: external_exports.number().positive().max(1e3).default(1),
+  /** Share of what enters the stage that goes on to the next. */
+  passRate: external_exports.number().min(0).max(1).default(1),
+  /** Where the price came from, in words. */
+  source: external_exports.string().trim().min(1).max(500),
+  /** The date it was read. */
+  on: DateOnlySchema2,
+  /** True only when a measured run or a charge set it. False for a quote or a guess. */
+  measured: external_exports.boolean().default(false),
+  /** What one provider credit costs in dollars. Read on the pull stage to price a charge that came back in credits. */
+  creditUsd: UsdSchema.optional()
+});
+var OutboundPricesSchema = external_exports.partialRecord(external_exports.enum(OUTBOUND_SOURCING_STAGES), OutboundStagePriceSchema);
+var OutboundAudienceSearchSchema = external_exports.strictObject({
+  provider: short3(40).min(1),
+  tool: short3(100).min(1),
+  filters: external_exports.record(short3(100), external_exports.json()).refine(
+    (filters) => !Object.keys(filters).some(
+      (key) => OUTBOUND_SEARCH_FORBIDDEN_KEYS.includes(key.toLowerCase())
+    ),
+    `The filters must not name ${OUTBOUND_SEARCH_FORBIDDEN_KEYS.join(", ")}: the count sets its own size.`
+  )
+});
+var PutOutboundAudienceRequestSchema = external_exports.strictObject({
+  about: external_exports.string().trim().min(1).max(1e3),
+  /** The play's name. The play need not be reported yet; its Slack channel is where runs are posted. */
+  targetPlay: OutboundPlayNameSchema,
+  search: OutboundAudienceSearchSchema,
+  /** Most people to take in a week. */
+  weeklyCeiling: external_exports.number().int().min(1).max(1e4),
+  prices: OutboundPricesSchema.refine((prices) => prices.pull_people !== void 0, "pull_people must be priced."),
+  screens: external_exports.array(short3(100).min(1)).max(30).default([]),
+  rulesVersion: short3(80).default(""),
+  active: external_exports.boolean().default(true)
+});
+var OutboundAudienceSnapshotSchema = external_exports.strictObject({
+  targetPlay: OutboundPlayNameSchema,
+  search: OutboundAudienceSearchSchema,
+  weeklyCeiling: external_exports.number().int().min(1).max(1e4),
+  prices: OutboundPricesSchema,
+  screens: external_exports.array(short3(100)),
+  rulesVersion: short3(80)
+});
+var OutboundAudienceSchema = external_exports.strictObject({
+  name: OutboundAudienceNameSchema,
+  about: external_exports.string(),
+  targetPlay: OutboundPlayNameSchema,
+  search: OutboundAudienceSearchSchema,
+  weeklyCeiling: external_exports.number().int(),
+  prices: OutboundPricesSchema,
+  screens: external_exports.array(external_exports.string()),
+  rulesVersion: external_exports.string(),
+  active: external_exports.boolean(),
+  createdBy: external_exports.string(),
+  updatedBy: external_exports.string(),
+  createdAt: TimestampSchema,
+  updatedAt: TimestampSchema,
+  /** This week's run for the audience. `missing` is true for an active audience with none after Monday 08:00 Toronto. */
+  thisWeek: external_exports.strictObject({
+    weekStart: DateOnlySchema2,
+    runId: OutboundSourceRunIdSchema.nullable(),
+    state: external_exports.enum(OUTBOUND_SOURCE_RUN_STATES).nullable(),
+    missing: external_exports.boolean()
+  })
+});
+var OutboundAudienceListResponseSchema = external_exports.strictObject({
+  items: external_exports.array(OutboundAudienceSchema).max(500),
+  /** True when this deployment can count a search. When false a run made now fails at once. */
+  countProviderSet: external_exports.boolean()
+});
+var OutboundEstimateStageSchema = external_exports.strictObject({
+  stage: external_exports.enum(OUTBOUND_SOURCING_STAGES),
+  unit: external_exports.enum(OUTBOUND_PRICE_UNITS),
+  units: external_exports.number().nonnegative(),
+  unitUsd: external_exports.number().nonnegative(),
+  usd: external_exports.number().nonnegative(),
+  measured: external_exports.boolean()
+});
+var OutboundEstimateSchema = external_exports.strictObject({
+  /** The count cut to the audience's weekly limit. */
+  people: CountSchema,
+  stages: external_exports.array(OutboundEstimateStageSchema).max(OUTBOUND_SOURCING_STAGES.length),
+  /** Rounded up to the cent. The most a release may allow. */
+  totalUsd: external_exports.number().nonnegative(),
+  /** True only when every priced stage is measured. */
+  measured: external_exports.boolean()
+});
+var OutboundChargeSchema = external_exports.strictObject({
+  id: IdSchema,
+  runId: OutboundSourceRunIdSchema,
+  provider: external_exports.string(),
+  tool: external_exports.string(),
+  units: external_exports.number(),
+  unitName: external_exports.string(),
+  costUsd: external_exports.number().nonnegative(),
+  providerRequestId: external_exports.string().nullable(),
+  note: external_exports.string(),
+  at: TimestampSchema
+});
+var OutboundBalanceSchema = external_exports.strictObject({ read: external_exports.literal(false), reason: external_exports.string() });
+var OutboundSourceRunSchema = external_exports.strictObject({
+  id: OutboundSourceRunIdSchema,
+  audience: OutboundAudienceNameSchema,
+  /** The Monday of the week in America/Toronto. */
+  weekStart: DateOnlySchema2,
+  state: external_exports.enum(OUTBOUND_SOURCE_RUN_STATES),
+  /** True for a count that has not moved for 30 minutes. A person may count again. */
+  stuck: external_exports.boolean(),
+  snapshot: OutboundAudienceSnapshotSchema,
+  searchHash: external_exports.string(),
+  count: CountSchema.nullable(),
+  countedAt: TimestampSchema.nullable(),
+  estimate: OutboundEstimateSchema.nullable(),
+  releasedMaxUsd: external_exports.number().nonnegative().nullable(),
+  /** Spent so far, from the ledger. */
+  spentUsd: external_exports.number().nonnegative(),
+  /** The released maximum less what the ledger holds, never below zero. Null unless the run is released. */
+  remainingUsd: external_exports.number().nonnegative().nullable(),
+  counts: external_exports.record(short3(80), CountSchema),
+  decidedBy: external_exports.string().nullable(),
+  decidedByName: external_exports.string().nullable(),
+  decidedAt: TimestampSchema.nullable(),
+  decisionReason: external_exports.string(),
+  stoppedReason: external_exports.string(),
+  countAttempts: CountSchema,
+  lastProgressAt: TimestampSchema,
+  slackPostedAt: TimestampSchema.nullable(),
+  /** The channel the run was posted to; null until posted. */
+  slackChannelId: external_exports.string().nullable(),
+  slackFailure: external_exports.string(),
+  /** The newer run that expired this one, when it was expired. */
+  replacedBy: OutboundSourceRunIdSchema.nullable(),
+  balance: OutboundBalanceSchema,
+  createdAt: TimestampSchema,
+  updatedAt: TimestampSchema
+});
+var OutboundSourceRunDetailSchema = external_exports.strictObject({
+  run: OutboundSourceRunSchema,
+  charges: external_exports.array(OutboundChargeSchema).max(1e3)
+});
+var OutboundSourcingStatsSchema = external_exports.strictObject({
+  made: CountSchema,
+  released: CountSchema,
+  rejected: CountSchema,
+  expired: CountSchema,
+  awaiting: CountSchema,
+  /** Days since the oldest run still awaiting release was made; null when none waits. Warns above 3. */
+  oldestAwaitingDays: external_exports.number().nonnegative().nullable(),
+  /** Median days from made to decided, over released and rejected runs; null when none was decided. */
+  medianDaysToDecision: external_exports.number().nonnegative().nullable(),
+  /** Runs stopped by a count that was charged, and what those lines cost. Above zero is a warning. */
+  charged: CountSchema,
+  chargedUsd: external_exports.number().nonnegative(),
+  failed: CountSchema,
+  /** Active audiences with no run for this week after Monday 08:00 Toronto. */
+  missing: CountSchema,
+  slackNotPosted: CountSchema
+});
+var OutboundSourceRunsQuerySchema = external_exports.strictObject({
+  audience: OutboundAudienceNameSchema.optional(),
+  state: external_exports.enum(OUTBOUND_SOURCE_RUN_STATES).optional(),
+  limit: external_exports.coerce.number().int().min(1).max(100).default(30)
+});
+var OutboundSourceRunListResponseSchema = external_exports.strictObject({
+  items: external_exports.array(OutboundSourceRunSchema).max(100),
+  stats: OutboundSourcingStatsSchema,
+  /** The Monday of this week in America/Toronto. */
+  weekStart: DateOnlySchema2,
+  countProviderSet: external_exports.boolean()
+});
+var ReleaseOutboundSourceRunRequestSchema = external_exports.strictObject({
+  maxUsd: UsdSchema.optional(),
+  reason: external_exports.string().trim().max(500).default("")
+});
+var RejectOutboundSourceRunRequestSchema = external_exports.strictObject({
+  reason: external_exports.string().trim().min(1).max(500)
 });
 
 // src/browser.ts
