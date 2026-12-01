@@ -28508,7 +28508,7 @@ var StdioServerTransport = class {
 import os3 from "node:os";
 
 // ../../packages/shared/src/schemas/core.ts
-var CONTRACT_VERSION = "1.80.0";
+var CONTRACT_VERSION = "1.82.0";
 var SOURCE_PROVIDERS = ["salesforce", "codebase", "postgres", "notion", "website", "granola"];
 var SourceProviderSchema = external_exports.enum(SOURCE_PROVIDERS);
 var SOURCE_SCOPES = ["organization", "workspace", "either"];
@@ -33190,6 +33190,476 @@ var OutboundLeadsQuerySchema = external_exports.strictObject({
 var OutboundLeadListResponseSchema = external_exports.strictObject({
   items: external_exports.array(OutboundLeadSchema).max(50)
 });
+
+// ../../packages/shared/src/outbound-loop.ts
+var OUTBOUND_PLAY_RUN_STATES = [
+  "queued",
+  "running",
+  "awaiting_release",
+  "done",
+  "stopped",
+  "blocked",
+  "failed",
+  "out_of_budget"
+];
+var OUTBOUND_PLAY_RUN_STAGES = ["probe", "health", "verdict", "compare"];
+var OUTBOUND_STEP_KINDS = ["code", "model", "read", "write"];
+var OUTBOUND_STEP_STATUSES = ["ok", "failed", "refused", "skipped"];
+var OUTBOUND_PLAY_RUN_REASONS = [
+  "switched_off",
+  "no_apollo_key",
+  "no_config",
+  "apollo_credentials",
+  "apollo_rate_limited",
+  "apollo_unavailable",
+  "apollo_unexpected_answer",
+  "sequence_not_found",
+  "sequence_name_not_unique",
+  "budget_apollo_calls",
+  "budget_contact_searches",
+  "counts_missing",
+  "round_history_not_held",
+  "stuck",
+  "step_failed"
+];
+var OUTBOUND_PLAY_RUNNERS = ["engine", "plum"];
+var OUTBOUND_SHADOW_OUTCOMES = ["match", "differs", "no_baseline"];
+var short4 = (max) => external_exports.string().max(max);
+var DateOnlySchema3 = external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+var ShareSchema = external_exports.number().min(0).max(1);
+var OutboundPlayRunIdSchema = external_exports.string().regex(/^prn_[A-Za-z0-9-]{8,64}$/);
+var OutboundLoopSettingsSchema = external_exports.strictObject({
+  sequences: external_exports.array(short4(300).min(1)).min(1).max(20),
+  apolloListIds: external_exports.array(short4(200).min(1)).min(1).max(10),
+  mailboxes: external_exports.strictObject({
+    /** The play's mailboxes by address; empty means every active mailbox. */
+    emails: external_exports.array(short4(320).min(3)).max(50).default([]),
+    exclude: external_exports.array(short4(320).min(3)).max(50).default([]),
+    /** A ceiling on what one mailbox sends a day, below the sales tool's own cap; null for none. */
+    perDay: external_exports.number().int().positive().max(1e4).nullable().default(null)
+  }).default({ emails: [], exclude: [], perDay: null }),
+  health: external_exports.strictObject({
+    windowDays: external_exports.number().int().min(1).max(30).default(7),
+    minSends: external_exports.number().int().min(1).max(1e5).default(20),
+    maxBounceRate: external_exports.number().gt(0).max(1).default(0.03),
+    maxSpamBlocks: external_exports.number().int().min(1).max(1e3).default(1)
+  }).default({ windowDays: 7, minSends: 20, maxBounceRate: 0.03, maxSpamBlocks: 1 }),
+  /** Emails one sequence needs delivered before its result is compared. */
+  armSize: external_exports.number().int().min(1).max(1e5).default(300),
+  winner: external_exports.strictObject({
+    confidence: external_exports.number().gt(0.5).lt(1).default(0.95),
+    /** Delivered in every sequence at which the loop stops waiting for a winner; null is three times the arm size. */
+    stopAt: external_exports.number().int().positive().max(1e6).nullable().default(null)
+  }).default({ confidence: 0.95, stopAt: null })
+});
+var SaveOutboundPlayConfigRequestSchema = external_exports.strictObject({
+  runner: external_exports.enum(OUTBOUND_PLAY_RUNNERS).default("engine"),
+  settings: OutboundLoopSettingsSchema
+});
+var OutboundPlayConfigSchema = external_exports.strictObject({
+  play: OutboundPlayNameSchema,
+  runner: external_exports.enum(OUTBOUND_PLAY_RUNNERS),
+  settings: OutboundLoopSettingsSchema,
+  /** sha256 of the runner and the settings; a play run records the one it ran with. */
+  hash: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  setBy: IdSchema,
+  setByName: external_exports.string().nullable(),
+  setAt: TimestampSchema
+});
+var OutboundApolloKeyStatusSchema = external_exports.strictObject({
+  configured: external_exports.boolean(),
+  /** The key's last characters, so a person can tell which one is saved; null when none is. */
+  label: short4(20).nullable(),
+  savedBy: IdSchema.nullable(),
+  savedByName: external_exports.string().nullable(),
+  savedAt: TimestampSchema.nullable()
+});
+var SaveOutboundApolloKeyRequestSchema = external_exports.strictObject({
+  apiKey: external_exports.string().trim().min(10).max(400)
+});
+var OutboundProbeSequenceSchema = external_exports.strictObject({
+  id: short4(200),
+  name: short4(300),
+  active: external_exports.boolean(),
+  /** Contacts of the audience in the sequence now, whatever their status in it. */
+  people: CountSchema,
+  /** Null when the sales tool gave no counts. */
+  stats: OutboundSequenceStatsSchema.nullable(),
+  steps: external_exports.array(
+    external_exports.strictObject({
+      kind: short4(60),
+      /** What the sales tool counts for each version of the email, in its order; null for one it has not counted. */
+      versions: external_exports.array(OutboundSequenceStatsSchema.nullable()).max(6)
+    })
+  ).max(12),
+  /** Why the steps are not here, when the sales tool would not show the sequence whole; empty otherwise. */
+  unread: short4(500)
+});
+var OutboundProbeMailboxSchema = external_exports.strictObject({
+  id: short4(200),
+  active: external_exports.boolean(),
+  /** What the mailbox may send a day: the sales tool's cap, or the play's ceiling when that is lower. Null for none. */
+  cap: CountSchema.nullable(),
+  /** Whether the play sends from it. */
+  used: external_exports.boolean(),
+  /** Why it is not used; empty when it is. */
+  why: short4(300)
+});
+var OutboundProbeSummarySchema = external_exports.strictObject({
+  readAt: TimestampSchema,
+  sequences: external_exports.array(OutboundProbeSequenceSchema).max(20),
+  mailboxes: external_exports.array(OutboundProbeMailboxSchema).max(200),
+  /** Contacts on the play's lists, each counted once. */
+  audience: CountSchema
+});
+var OutboundHealthSummarySchema = external_exports.strictObject({
+  windowDays: CountSchema,
+  sent: CountSchema,
+  bounced: CountSchema,
+  spamBlocked: CountSchema,
+  replied: CountSchema,
+  bounceRate: ShareSchema,
+  replyRate: ShareSchema,
+  /** Sends since a person last resumed the play; only these can pause it again. */
+  judgedSent: CountSchema,
+  /** Why the mail calls for a pause, in words; empty when it does not. */
+  pauseReason: short4(300),
+  /** Whether the engine's ledger has the play paused now. */
+  paused: external_exports.boolean(),
+  bySequence: external_exports.array(external_exports.strictObject({ id: short4(200), sent: CountSchema, replied: CountSchema, bounced: CountSchema })).max(40),
+  byMailbox: external_exports.array(external_exports.strictObject({ id: short4(200), sent: CountSchema, bounced: CountSchema, spamBlocked: CountSchema })).max(200),
+  /** Messages the sales tool did not send, by its reason. */
+  notSent: external_exports.record(short4(80), CountSchema)
+});
+var OutboundLoopVerdictSchema = OutboundVerdictSchema.extend({
+  arms: external_exports.array(
+    external_exports.strictObject({
+      name: short4(300),
+      delivered: CountSchema,
+      replied: CountSchema,
+      people: CountSchema,
+      rate: ShareSchema
+    })
+  ).max(20),
+  /** True when these counts would record a winner if plum ran the play. */
+  wouldDeclare: external_exports.boolean()
+});
+var OutboundShadowFieldSchema = external_exports.strictObject({
+  /** What it belongs to: a sequence's name, a mailbox id, `audience` or `verdict`. */
+  where: short4(300),
+  /** Which value: `state`, `delivered`, `replied`, `bounced`, `people`, `steps`, `versions`, `cap`, `size`, `kind`... */
+  what: short4(60),
+  hosted: short4(200),
+  laptop: short4(200),
+  /** True for a count that only grew between the earlier reading and the later one: time explains it. */
+  moved: external_exports.boolean()
+});
+var OutboundShadowSchema = external_exports.strictObject({
+  outcome: external_exports.enum(OUTBOUND_SHADOW_OUTCOMES),
+  /** When the engine reported the record compared with; null without one. */
+  baselineReportedAt: TimestampSchema.nullable(),
+  /** Values compared. */
+  compared: CountSchema,
+  /** Every value that is not equal. `match` means each one is `moved`. */
+  fields: external_exports.array(OutboundShadowFieldSchema).max(200),
+  /** What could not be compared and why, in a few words each. */
+  leftOut: external_exports.array(short4(200)).max(10)
+});
+var OutboundPlayRunResultSchema = external_exports.strictObject({
+  probe: OutboundProbeSummarySchema.nullable().default(null),
+  health: OutboundHealthSummarySchema.nullable().default(null),
+  verdict: OutboundLoopVerdictSchema.nullable().default(null),
+  shadow: OutboundShadowSchema.nullable().default(null)
+});
+var OutboundPlayRunStepSchema = external_exports.strictObject({
+  stage: external_exports.enum(OUTBOUND_PLAY_RUN_STAGES),
+  /** 1 for the first try of the play run; one more each time a person restarts it. */
+  attempt: external_exports.number().int().min(1),
+  kind: external_exports.enum(OUTBOUND_STEP_KINDS),
+  status: external_exports.enum(OUTBOUND_STEP_STATUSES),
+  reasonCode: external_exports.enum(OUTBOUND_PLAY_RUN_REASONS).nullable(),
+  startedAt: TimestampSchema,
+  endedAt: TimestampSchema,
+  apolloCalls: CountSchema,
+  tokens: CountSchema,
+  usd: external_exports.number().nonnegative()
+});
+var OutboundPlayRunSchema = external_exports.strictObject({
+  id: OutboundPlayRunIdSchema,
+  play: OutboundPlayNameSchema,
+  /** The day the play run belongs to, in America/Toronto. One play has one play run a weekday. */
+  weekday: DateOnlySchema3,
+  state: external_exports.enum(OUTBOUND_PLAY_RUN_STATES),
+  reasonCode: external_exports.enum(OUTBOUND_PLAY_RUN_REASONS).nullable(),
+  runner: external_exports.enum(OUTBOUND_PLAY_RUNNERS),
+  configHash: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  versions: external_exports.strictObject({ rules: short4(40), contract: short4(20) }),
+  budget: external_exports.strictObject({ apolloCalls: CountSchema, contactSearches: CountSchema }),
+  used: external_exports.strictObject({
+    steps: CountSchema,
+    apolloCalls: CountSchema,
+    contactSearches: CountSchema,
+    /** Calls a budget or the sales tool's own limit refused. */
+    refusals: CountSchema
+  }),
+  attempts: external_exports.number().int().min(1),
+  /** `schedule`, or the person who started it. */
+  startedBy: IdSchema,
+  startedByName: external_exports.string().nullable(),
+  result: OutboundPlayRunResultSchema,
+  createdAt: TimestampSchema,
+  endedAt: TimestampSchema.nullable(),
+  lastProgressAt: TimestampSchema
+});
+var OutboundPlayRunDetailSchema = external_exports.strictObject({
+  run: OutboundPlayRunSchema,
+  steps: external_exports.array(OutboundPlayRunStepSchema).max(100)
+});
+var OutboundPlayRunStatsSchema = external_exports.strictObject({
+  made: CountSchema,
+  /** Play runs made by 08:00 Toronto on their weekday. */
+  onTime: CountSchema,
+  done: CountSchema,
+  failed: CountSchema,
+  blocked: CountSchema,
+  outOfBudget: CountSchema,
+  /** Running play runs with no step for 30 minutes. Above zero is a warning. */
+  stuck: CountSchema,
+  /** Plays with settings and no play run for today after 08:00 Toronto on a weekday. Above zero is a warning. */
+  missing: CountSchema,
+  shadowMatch: CountSchema,
+  shadowDiffers: CountSchema,
+  shadowNoBaseline: CountSchema,
+  /** Calls made to the sales tool, the most the play runs were allowed, and calls refused. */
+  apolloCalls: CountSchema,
+  apolloBudget: CountSchema,
+  refusals: CountSchema
+});
+var OutboundPlayRunsQuerySchema = external_exports.strictObject({
+  play: OutboundPlayNameSchema.optional(),
+  limit: external_exports.coerce.number().int().min(1).max(200).default(60)
+});
+var OutboundPlayRunListResponseSchema = external_exports.strictObject({
+  items: external_exports.array(OutboundPlayRunSchema).max(200),
+  stats: OutboundPlayRunStatsSchema,
+  /** Today in America/Toronto. */
+  today: DateOnlySchema3,
+  /** False when the deployment has the loop switched off. */
+  loopOn: external_exports.boolean(),
+  apolloKey: OutboundApolloKeyStatusSchema,
+  /** The settings in force for each play that has any. */
+  configs: external_exports.array(OutboundPlayConfigSchema).max(50)
+});
+
+// ../../packages/shared/src/outbound-drafts.ts
+var short5 = (max) => external_exports.string().max(max);
+var DateOnlySchema4 = external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+var HashSchema = external_exports.string().regex(/^[a-f0-9]{64}$/);
+var OutboundDraftRequestIdSchema = external_exports.string().regex(/^sdr_[A-Za-z0-9-]{8,64}$/);
+var OutboundSequenceDraftIdSchema = external_exports.string().regex(/^sqd_[A-Za-z0-9-]{8,64}$/);
+var OUTBOUND_COPY_PERSONAS = ["executive", "manager"];
+var OutboundProofLineSchema = external_exports.strictObject({
+  id: external_exports.string().regex(/^[a-z][a-z0-9-]{0,39}$/),
+  /** The fact as copy may state it. */
+  text: short5(500).min(1),
+  /** Every number the fact carries, as it would be typed ("40%", "3", "$2M"). */
+  numbers: external_exports.array(short5(20).min(1)).max(10).default([]),
+  /** Every customer or company name the fact carries. */
+  names: external_exports.array(short5(120).min(1)).max(10).default([]),
+  /** Where the fact comes from, for the person who approves it. */
+  source: short5(300).default(""),
+  asOf: DateOnlySchema4.nullable().default(null)
+});
+var OutboundCopyFieldSchema = external_exports.strictObject({
+  name: external_exports.string().regex(/^[a-z][a-z0-9_]{0,59}$/),
+  holds: short5(300).min(1)
+});
+var OutboundCopyBriefSettingsSchema = external_exports.strictObject({
+  persona: external_exports.enum(OUTBOUND_COPY_PERSONAS),
+  /** Who the readers are, as a segment: role, kind of company, size. */
+  audience: short5(600).min(1),
+  /** What the sender's company does, in one sentence. */
+  product: short5(400).min(1),
+  /** What a yes leads to: the small thing the reader is asked for. */
+  ask: short5(300).min(1),
+  proof: external_exports.array(OutboundProofLineSchema).max(12).default([]),
+  /** The house rules, one a line. They win over the skill where the two disagree. */
+  rules: external_exports.array(short5(400).min(1)).max(20).default([]),
+  /** Merge fields beyond the sales tool's own (first name, company, title). */
+  fields: external_exports.array(OutboundCopyFieldSchema).max(12).default([]),
+  /** The line that ends every email that starts a thread. */
+  optOut: short5(300).default("")
+});
+var SaveOutboundCopyBriefRequestSchema = external_exports.strictObject({ settings: OutboundCopyBriefSettingsSchema });
+var OutboundCopyBriefSchema = external_exports.strictObject({
+  play: OutboundPlayNameSchema,
+  settings: OutboundCopyBriefSettingsSchema,
+  /** sha256 of the settings; a draft request records the one it was written from. */
+  hash: HashSchema,
+  setBy: IdSchema,
+  setByName: external_exports.string().nullable(),
+  setAt: TimestampSchema
+});
+var OutboundCopyBriefResponseSchema = external_exports.strictObject({ brief: OutboundCopyBriefSchema.nullable() });
+var OutboundDraftStepSchema = external_exports.strictObject({
+  /** Days after the email before it; 0 for the first. */
+  waitDays: CountSchema,
+  thread: external_exports.enum(["new", "reply"]),
+  subjects: external_exports.array(short5(200)).max(6).default([]),
+  /** The body's paragraphs, merge fields written {{field}}. */
+  body: external_exports.array(short5(1200)).max(16)
+});
+var OutboundDraftCopySchema = external_exports.strictObject({
+  name: short5(300).min(1),
+  /** The value this sequence leads with, in a few words; sequences of one request differ in it. */
+  angle: short5(300),
+  /** The skill's framework the first email follows. */
+  framework: short5(120),
+  steps: external_exports.array(OutboundDraftStepSchema).min(1).max(6),
+  /** Ids of the brief's proof lines the copy cites. */
+  proofUsed: external_exports.array(short5(40)).max(12).default([])
+});
+var OUTBOUND_COPY_CHECK_LEVELS = ["block", "warning"];
+var OUTBOUND_COPY_RULES = [
+  "too_many_emails",
+  "first_email",
+  "follow_up_wait",
+  "no_subject",
+  "subject_on_reply",
+  "too_many_subjects",
+  "same_subject",
+  "empty_body",
+  "unknown_field",
+  "number_not_in_proof",
+  "name_not_in_proof",
+  "unknown_proof",
+  "too_long",
+  "too_many_sentences",
+  "follow_up_longer",
+  "subject_length",
+  "subject_case",
+  "subject_punctuation",
+  "questions",
+  "banned_phrase",
+  "spam_word",
+  "generic_word",
+  "bullets",
+  "link",
+  "sequences_alike"
+];
+var OutboundCopyCheckSchema = external_exports.strictObject({
+  level: external_exports.enum(OUTBOUND_COPY_CHECK_LEVELS),
+  rule: external_exports.enum(OUTBOUND_COPY_RULES),
+  /** Which part: "email 2", "email 1, subject B", or empty for the whole sequence. */
+  where: short5(80),
+  /** What was found, in words a person can act on. */
+  detail: short5(400)
+});
+var OUTBOUND_DRAFT_REQUEST_STATES = ["queued", "drafting", "ready", "failed"];
+var OUTBOUND_DRAFT_REASONS = [
+  "switched_off",
+  "no_brief",
+  "no_model_key",
+  "model_refused",
+  "model_unavailable",
+  "answer_invalid",
+  "stuck",
+  "step_failed"
+];
+var StartOutboundDraftRequestSchema = external_exports.strictObject({
+  /** How many sequences to write, each leading with a different value. */
+  sequences: external_exports.number().int().min(1).max(4).default(3),
+  /** A steer from the person asking, such as an angle to try. Empty for none. */
+  note: short5(600).default("")
+});
+var OutboundDraftRequestSchema = external_exports.strictObject({
+  id: OutboundDraftRequestIdSchema,
+  play: OutboundPlayNameSchema,
+  state: external_exports.enum(OUTBOUND_DRAFT_REQUEST_STATES),
+  reasonCode: external_exports.enum(OUTBOUND_DRAFT_REASONS).nullable(),
+  sequences: CountSchema,
+  note: short5(600),
+  briefHash: HashSchema,
+  /** sha256 of the instruction the model was given: the cold-email skill's files and plum's own section. */
+  skillVersion: HashSchema,
+  /** The model that drafted, as set for the deployment: `provider:model`, such as `anthropic:claude-opus-5-5`. */
+  model: short5(120),
+  /** Model requests made: 1, or 2 when the first answer failed its checks. */
+  asks: CountSchema,
+  inputTokens: CountSchema,
+  outputTokens: CountSchema,
+  /** Dollars for the model requests; null when the model has no listed price, so the cost is unknown. */
+  usd: external_exports.number().min(0).nullable(),
+  requestedBy: IdSchema,
+  requestedByName: external_exports.string().nullable(),
+  createdAt: TimestampSchema,
+  endedAt: TimestampSchema.nullable(),
+  lastProgressAt: TimestampSchema
+});
+var OUTBOUND_SEQUENCE_DRAFT_STATES = ["drafted", "edited", "approved", "discarded"];
+var OutboundSequenceDraftSchema = external_exports.strictObject({
+  id: OutboundSequenceDraftIdSchema,
+  requestId: OutboundDraftRequestIdSchema,
+  play: OutboundPlayNameSchema,
+  /** 1 is the model's; each edit, approval or discard adds one. */
+  version: external_exports.number().int().min(1),
+  state: external_exports.enum(OUTBOUND_SEQUENCE_DRAFT_STATES),
+  copy: OutboundDraftCopySchema,
+  checks: external_exports.array(OutboundCopyCheckSchema).max(200),
+  /** Words added or removed between the model's version and this one. */
+  wordsChanged: CountSchema,
+  /** Null for the model's version. */
+  by: IdSchema.nullable(),
+  byName: external_exports.string().nullable(),
+  at: TimestampSchema,
+  skillVersion: HashSchema,
+  model: short5(120)
+});
+var EditOutboundSequenceDraftRequestSchema = external_exports.strictObject({
+  version: external_exports.number().int().min(1),
+  copy: OutboundDraftCopySchema
+});
+var DecideOutboundSequenceDraftRequestSchema = external_exports.strictObject({ version: external_exports.number().int().min(1) });
+var OutboundDraftStatsSchema = external_exports.strictObject({
+  requests: CountSchema,
+  failed: CountSchema,
+  /** Requests drafting with no progress for 15 minutes. */
+  stuck: CountSchema,
+  /** Requests whose first answer had no block. */
+  cleanFirstAsk: CountSchema,
+  drafts: CountSchema,
+  open: CountSchema,
+  approved: CountSchema,
+  /** Approved as the model wrote them. */
+  approvedUnedited: CountSchema,
+  discarded: CountSchema,
+  /** Median words changed before approval; null with no approval. */
+  wordsChangedMedian: external_exports.number().min(0).nullable(),
+  inputTokens: CountSchema,
+  outputTokens: CountSchema,
+  /** Dollars of the requests whose cost is known. */
+  usd: external_exports.number().min(0),
+  /** Requests whose cost is unknown: their model has no listed price. */
+  unpriced: CountSchema
+});
+var OutboundSequenceDraftsQuerySchema = external_exports.strictObject({
+  play: OutboundPlayNameSchema.optional(),
+  limit: external_exports.coerce.number().int().min(1).max(100).default(40)
+});
+var OutboundSequenceDraftListResponseSchema = external_exports.strictObject({
+  requests: external_exports.array(OutboundDraftRequestSchema).max(100),
+  /** The newest version of every draft of those requests. */
+  drafts: external_exports.array(OutboundSequenceDraftSchema).max(400),
+  stats: OutboundDraftStatsSchema,
+  /** False when the deployment has drafting switched off or holds no model key. */
+  draftingOn: external_exports.boolean(),
+  /** The model a new request would be drafted by, as `provider:model`; null when none is set up. */
+  model: short5(120).nullable(),
+  /** The copy brief in force for each play that has one. */
+  briefs: external_exports.array(OutboundCopyBriefSchema).max(50)
+});
+var OutboundDraftRequestResponseSchema = external_exports.strictObject({ request: OutboundDraftRequestSchema });
+var OutboundSequenceDraftResponseSchema = external_exports.strictObject({ draft: OutboundSequenceDraftSchema });
 
 // src/config.ts
 import fs from "node:fs";
