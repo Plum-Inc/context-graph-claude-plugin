@@ -19674,7 +19674,7 @@ function date4(params) {
 }
 
 // ../../packages/shared/src/schemas/core.ts
-var CONTRACT_VERSION = "1.79.0";
+var CONTRACT_VERSION = "1.80.0";
 var SOURCE_PROVIDERS = ["salesforce", "codebase", "postgres", "notion", "website", "granola"];
 var SourceProviderSchema = external_exports.enum(SOURCE_PROVIDERS);
 var SOURCE_SCOPES = ["organization", "workspace", "either"];
@@ -23848,6 +23848,8 @@ var OUTBOUND_SOURCE_RUN_STATES = [
   "stopped",
   "failed"
 ];
+var OUTBOUND_PULL_PHASES = ["not_started", "running", "done", "stopped", "failed", "unconfirmed"];
+var OUTBOUND_CHARGE_KINDS = ["charge", "intent"];
 var OUTBOUND_SEARCH_FORBIDDEN_KEYS = ["size", "limit", "page", "per_page"];
 var short3 = (max) => external_exports.string().max(max);
 var DateOnlySchema2 = external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -23896,6 +23898,8 @@ var PutOutboundAudienceRequestSchema = external_exports.strictObject({
 var OutboundAudienceSnapshotSchema = external_exports.strictObject({
   targetPlay: OutboundPlayNameSchema,
   search: OutboundAudienceSearchSchema,
+  /** The filters actually sent, with a relative start date turned into a date, and the oldest start date they allow. */
+  resolved: external_exports.strictObject({ filters: external_exports.record(short3(100), external_exports.json()), windowStart: DateOnlySchema2.nullable() }).optional(),
   weeklyCeiling: external_exports.number().int().min(1).max(1e4),
   prices: OutboundPricesSchema,
   screens: external_exports.array(short3(100)),
@@ -23937,8 +23941,10 @@ var OutboundEstimateStageSchema = external_exports.strictObject({
   measured: external_exports.boolean()
 });
 var OutboundEstimateSchema = external_exports.strictObject({
-  /** The count cut to the audience's weekly limit. */
+  /** The count cut to the audience's weekly limit. With no free count it is the weekly limit itself. */
   people: CountSchema,
+  /** `counted` when the people are a free count cut to the limit; `weekly_limit` when there was no count. */
+  basis: external_exports.enum(["counted", "weekly_limit"]).default("counted"),
   stages: external_exports.array(OutboundEstimateStageSchema).max(OUTBOUND_SOURCING_STAGES.length),
   /** Rounded up to the cent. The most a release may allow. */
   totalUsd: external_exports.number().nonnegative(),
@@ -23948,6 +23954,15 @@ var OutboundEstimateSchema = external_exports.strictObject({
 var OutboundChargeSchema = external_exports.strictObject({
   id: IdSchema,
   runId: OutboundSourceRunIdSchema,
+  kind: external_exports.enum(OUTBOUND_CHARGE_KINDS),
+  /** For a charge that closes an intent, the intent's id. */
+  intentId: IdSchema.nullable(),
+  /** The hash of the request a pull line is for; null for a count. */
+  requestHash: external_exports.string().nullable(),
+  /** The page of the pull the line is for. */
+  page: CountSchema.nullable(),
+  /** The key the call was sent with, so a person can find it in the provider's usage. */
+  idempotencyKey: external_exports.string().nullable(),
   provider: external_exports.string(),
   tool: external_exports.string(),
   units: external_exports.number(),
@@ -23958,6 +23973,65 @@ var OutboundChargeSchema = external_exports.strictObject({
   at: TimestampSchema
 });
 var OutboundBalanceSchema = external_exports.strictObject({ read: external_exports.literal(false), reason: external_exports.string() });
+var OUTBOUND_PULL_END_CODES = [
+  "weekly_limit",
+  "no_more_people",
+  "maximum_reached",
+  "price_above_reserve",
+  "no_billing",
+  "stopped_by_person",
+  "refused_credentials",
+  "refused_configuration",
+  "refused_response",
+  "rate_limited",
+  "bad_shape",
+  "unconfirmed_call",
+  "approval_mismatch",
+  "cursor_repeated",
+  "release_expired",
+  "switched_off",
+  "no_provider",
+  "unknown"
+];
+var OutboundPullEndCodeSchema = external_exports.enum(OUTBOUND_PULL_END_CODES);
+var OutboundCallsSchema = external_exports.strictObject({
+  attempted: CountSchema,
+  confirmed: CountSchema,
+  failed: CountSchema,
+  unknown: CountSchema
+});
+var OutboundPullSchema = external_exports.strictObject({
+  /** Pages read so far, from the provider or from storage. */
+  pages: CountSchema,
+  /** The pages the weekly limit needs at 30 a page. */
+  plannedPages: CountSchema,
+  /** People the provider returned, known or new. What is paid for. */
+  returned: CountSchema,
+  newPeople: CountSchema,
+  /** Returned people who were already leads of this workspace. Counted, never added. */
+  knownPeople: CountSchema,
+  /** Returned profiles with neither a profile address nor a name. */
+  unusable: CountSchema,
+  /** Returned people whose role started inside the resolved window. */
+  inWindow: CountSchema,
+  /** The provider's own total for the search, from the first page. Null until a page was read. It may not be exact. */
+  matches: CountSchema.nullable(),
+  /** Page reads that paid nothing, because the answer was already stored. */
+  answeredFromStorage: CountSchema,
+  /** The most the pull itself may spend: its stage's estimate times the reservation margin. */
+  shareUsd: external_exports.number().nonnegative(),
+  startedAt: TimestampSchema.nullable(),
+  finishedAt: TimestampSchema.nullable(),
+  /** True for a running pull that has not moved for 30 minutes. A person may stop it. */
+  stuck: external_exports.boolean(),
+  /** True when Resume would be accepted now. */
+  resumable: external_exports.boolean(),
+  /** Why a pull ended early, in a word the code reads (see endCode for the closed list). Empty otherwise. */
+  stopKind: external_exports.string(),
+  /** The same ending as a code from the closed list; null while the pull has not ended. */
+  endCode: OutboundPullEndCodeSchema.nullable(),
+  calls: OutboundCallsSchema
+});
 var OutboundSourceRunSchema = external_exports.strictObject({
   id: OutboundSourceRunIdSchema,
   audience: OutboundAudienceNameSchema,
@@ -23972,10 +24046,17 @@ var OutboundSourceRunSchema = external_exports.strictObject({
   countedAt: TimestampSchema.nullable(),
   estimate: OutboundEstimateSchema.nullable(),
   releasedMaxUsd: external_exports.number().nonnegative().nullable(),
-  /** Spent so far, from the ledger. */
+  /** Spent so far: the charge lines of the ledger. */
   spentUsd: external_exports.number().nonnegative(),
-  /** The released maximum less what the ledger holds, never below zero. Null unless the run is released. */
+  /** What the open intents may still cost, at their worst case. Held back from the run until they are confirmed. */
+  reservedUsd: external_exports.number().nonnegative(),
+  /** Calls started and not confirmed. Above zero is a warning. */
+  openIntents: CountSchema,
+  /** The released maximum less what was spent and reserved, never below zero. Null unless the run is released or running. */
   remainingUsd: external_exports.number().nonnegative().nullable(),
+  /** Where the pull stands; null for a run that has none. */
+  phase: external_exports.enum(OUTBOUND_PULL_PHASES).nullable(),
+  pull: OutboundPullSchema,
   counts: external_exports.record(short3(80), CountSchema),
   decidedBy: external_exports.string().nullable(),
   decidedByName: external_exports.string().nullable(),
@@ -24014,7 +24095,36 @@ var OutboundSourcingStatsSchema = external_exports.strictObject({
   failed: CountSchema,
   /** Active audiences with no run for this week after Monday 08:00 Toronto. */
   missing: CountSchema,
-  slackNotPosted: CountSchema
+  slackNotPosted: CountSchema,
+  /** New leads, and new leads for each confirmed dollar; null when nothing was spent. */
+  peoplePulled: CountSchema,
+  peoplePerDollar: external_exports.number().nonnegative().nullable(),
+  /** Confirmed spend, the maxima released, and what any run spent above its maximum or its pull share. */
+  spentUsd: external_exports.number().nonnegative(),
+  releasedUsd: external_exports.number().nonnegative(),
+  overMaxUsd: external_exports.number().nonnegative(),
+  answeredFromStorage: CountSchema,
+  /** Calls started and not confirmed, and what they hold back. Above zero is a warning. */
+  openIntents: CountSchema,
+  openIntentUsd: external_exports.number().nonnegative(),
+  newPeople: CountSchema,
+  knownPeople: CountSchema,
+  /** Share of returned people already known, and the dollars spent on them; null when no people were returned. */
+  knownShare: external_exports.number().min(0).max(1).nullable(),
+  knownUsd: external_exports.number().nonnegative(),
+  /** Share of returned people whose role started inside the window; a fall means the provider ignores the filter. */
+  inWindowShare: external_exports.number().min(0).max(1).nullable(),
+  /** Runs stopped by a price above its worst case or with no price, and released runs whose job was never sent. */
+  priceStops: CountSchema,
+  notStarted: CountSchema,
+  /** Runs by how their pull ended, keyed by end code. A run that has not ended is not counted. */
+  endCodes: external_exports.record(short3(40), CountSchema),
+  /** Calls the provider answered after a lost reply, found again by asking for the key. */
+  recoveredCalls: CountSchema,
+  /** Confirmed dollars for each new person; null when nobody is new. */
+  usdPerNewPerson: external_exports.number().nonnegative().nullable(),
+  /** Running pulls that have not moved for 30 minutes. */
+  stuckRuns: CountSchema
 });
 var OutboundSourceRunsQuerySchema = external_exports.strictObject({
   audience: OutboundAudienceNameSchema.optional(),
@@ -24034,6 +24144,41 @@ var ReleaseOutboundSourceRunRequestSchema = external_exports.strictObject({
 });
 var RejectOutboundSourceRunRequestSchema = external_exports.strictObject({
   reason: external_exports.string().trim().min(1).max(500)
+});
+var ResolveOutboundIntentRequestSchema = external_exports.strictObject({
+  outcome: external_exports.enum(["charged", "not_charged"]),
+  reason: external_exports.string().trim().min(1).max(500)
+});
+var OutboundLeadSchema = external_exports.strictObject({
+  leadId: external_exports.string(),
+  runId: OutboundSourceRunIdSchema,
+  audience: OutboundAudienceNameSchema,
+  fullName: external_exports.string(),
+  title: external_exports.string(),
+  headline: external_exports.string(),
+  city: external_exports.string(),
+  region: external_exports.string(),
+  country: external_exports.string(),
+  /** The professional-network address; null when the provider gave none. */
+  profileUrl: external_exports.string().nullable(),
+  companyName: external_exports.string(),
+  companyDomain: external_exports.string(),
+  companyIndustries: external_exports.array(external_exports.string()),
+  companyHeadcount: CountSchema.nullable(),
+  companyHeadcountRange: external_exports.string(),
+  companyHqCountry: external_exports.string(),
+  roleTitle: external_exports.string(),
+  roleStartedOn: DateOnlySchema2.nullable(),
+  roleSeniority: external_exports.string(),
+  roleFunction: external_exports.string(),
+  stage: external_exports.literal("pulled"),
+  firstSeenAt: TimestampSchema
+});
+var OutboundLeadsQuerySchema = external_exports.strictObject({
+  limit: external_exports.coerce.number().int().min(1).max(50).default(10)
+});
+var OutboundLeadListResponseSchema = external_exports.strictObject({
+  items: external_exports.array(OutboundLeadSchema).max(50)
 });
 
 // src/buildInfo.ts
