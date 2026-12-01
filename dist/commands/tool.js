@@ -7861,8 +7861,8 @@ var error20 = () => {
       case "invalid_union":
         return "\u05E7\u05DC\u05D8 \u05DC\u05D0 \u05EA\u05E7\u05D9\u05DF";
       case "invalid_element": {
-        const place = withDefinite(issue2.origin ?? "array");
-        return `\u05E2\u05E8\u05DA \u05DC\u05D0 \u05EA\u05E7\u05D9\u05DF \u05D1${place}`;
+        const place2 = withDefinite(issue2.origin ?? "array");
+        return `\u05E2\u05E8\u05DA \u05DC\u05D0 \u05EA\u05E7\u05D9\u05DF \u05D1${place2}`;
       }
       default:
         return `\u05E7\u05DC\u05D8 \u05DC\u05D0 \u05EA\u05E7\u05D9\u05DF`;
@@ -9314,8 +9314,8 @@ function ko_default() {
 }
 
 // ../../node_modules/.bun/zod@4.6.5/node_modules/zod/v4/locales/lt.js
-var capitalizeFirstCharacter = (text4) => {
-  return text4.charAt(0).toUpperCase() + text4.slice(1);
+var capitalizeFirstCharacter = (text5) => {
+  return text5.charAt(0).toUpperCase() + text5.slice(1);
 };
 function getUnitTypeFromNumber(number4) {
   const abs = Math.abs(number4);
@@ -19677,7 +19677,7 @@ function date4(params) {
 import os3 from "node:os";
 
 // ../../packages/shared/src/schemas/core.ts
-var CONTRACT_VERSION = "1.82.0";
+var CONTRACT_VERSION = "1.83.0";
 var SOURCE_PROVIDERS = ["salesforce", "codebase", "postgres", "notion", "website", "granola"];
 var SourceProviderSchema = external_exports.enum(SOURCE_PROVIDERS);
 var SOURCE_SCOPES = ["organization", "workspace", "either"];
@@ -22204,6 +22204,7 @@ var PLUM_UPDATE_FILE_MAX_CHARS = 6e4;
 var PLUM_UPDATE_MAX_CHARS = 5e5;
 var PLUM_UPDATE_LIMITS_TEXT = `At most ${PLUM_UPDATE_MAX_FILES} files, ${PLUM_UPDATE_FILE_MAX_CHARS.toLocaleString("en-US")} characters per file and ${PLUM_UPDATE_MAX_CHARS.toLocaleString("en-US")} characters in all.`;
 var PLUM_RATIONALE_TEXT = 'Write three Markdown sections, in this order: "## Before" (what the ontology says now), "## What changed" (one bullet per change) and "## Why" (the reason, and the sources: document names, meeting dates, who said it). Use short sentences in the active voice, one idea in each (ASD-STE100 style). Leave out filler and detail that the diff shows. Plain text without these sections goes under Why, with the changed files listed for you.';
+var PlumGapIdSchema = external_exports.string().regex(/^gap_[0-9a-f]{64}$/, "A gap id is gap_ and 64 hex characters.");
 var PlumOntologyUpdateRequestSchema = external_exports.strictObject({
   title: external_exports.string().trim().min(1).max(200).describe("What the change does, in a few words."),
   rationale: external_exports.string().trim().min(1).max(4e3).describe(`The pull request description the reviewer reads before approving. ${PLUM_RATIONALE_TEXT}`),
@@ -22225,7 +22226,12 @@ var PlumOntologyUpdateRequestSchema = external_exports.strictObject({
    * Where the update lands (1.36.0): the workspace's own ontology (the default) or the firm's playbook at the root of
    * the shared repository. A playbook update takes an admin and never touches engagements/.
    */
-  target: PlumOntologyTargetSchema.optional()
+  target: PlumOntologyTargetSchema.optional(),
+  /**
+   * The gaps this update closes (1.83.0, docs/ontology-gaps/SPEC.md): each is linked to the proposal, unless it is
+   * dismissed or already has a proposal that is open or merged.
+   */
+  gapIds: external_exports.array(PlumGapIdSchema).max(PLUM_UPDATE_MAX_FILES).optional()
 });
 var PlumProposalChangeSchema = PlumOntologyEntrySchema.extend({
   status: external_exports.enum(["added", "modified", "deleted"])
@@ -22336,6 +22342,96 @@ var PlumIngestStatsSchema = external_exports.object({
       at: external_exports.string()
     })
   )
+});
+var PLUM_GAP_KINDS = ["missing", "wrong", "out_of_date"];
+var PLUM_GAP_STATUSES = ["open", "proposed", "fixed", "dismissed"];
+var PLUM_GAP_REPORTS_PER_DAY = 100;
+var PLUM_GAP_LIST_LIMIT = 50;
+var PlumGapReportRequestSchema = external_exports.strictObject({
+  /** Made once per call by the caller: a repeat with the same key is the same report and counts once. */
+  reportKey: external_exports.string().min(8).max(200),
+  kind: external_exports.enum(PLUM_GAP_KINDS),
+  /** The fact, in a few words: what a list of gaps shows, and what a gap with no line is told apart by. */
+  subject: external_exports.string().trim().min(1).max(200),
+  path: external_exports.string().trim().min(1).max(300).nullable().default(null),
+  /** The line as the file has it. A wrong or out-of-date gap always names one. */
+  line: external_exports.string().trim().min(1).max(2e3).nullable().default(null),
+  lineNumber: external_exports.number().int().min(1).nullable().default(null),
+  needed: external_exports.string().trim().min(1).max(1e3),
+  found: external_exports.string().trim().min(1).max(1e3).nullable().default(null),
+  suggestion: external_exports.string().trim().min(1).max(2e3).nullable().default(null),
+  suggestionSource: external_exports.string().trim().min(1).max(500).nullable().default(null),
+  skill: external_exports.string().trim().min(1).max(60).nullable().default(null),
+  /** The gap this report repeats, when the caller matched it against the list; then the key is not derived. */
+  sameAs: PlumGapIdSchema.nullable().default(null)
+}).refine((report) => report.line === null || report.path !== null, {
+  path: ["path"],
+  message: "A report that quotes a line names the file the line is in."
+}).refine((report) => report.kind === "missing" || report.line !== null, {
+  path: ["line"],
+  message: "A wrong or out-of-date report quotes the line that is wrong."
+});
+var PlumGapSchema = external_exports.object({
+  id: external_exports.string(),
+  kind: external_exports.enum(PLUM_GAP_KINDS),
+  status: external_exports.enum(PLUM_GAP_STATUSES),
+  /** The name of the folder the workspace read when the gap was first seen; null at the repository root. */
+  engagement: external_exports.string().nullable(),
+  subject: external_exports.string(),
+  path: external_exports.string().nullable(),
+  line: external_exports.string().nullable(),
+  /** How many times it was reported, and how many of those came after it was dismissed or a proposal was linked. */
+  reports: external_exports.number().int(),
+  reportsSince: external_exports.number().int().default(0),
+  firstSeenAt: external_exports.string(),
+  lastSeenAt: external_exports.string(),
+  /** The newest report, for what the work needed. */
+  latest: external_exports.object({
+    lineNumber: external_exports.number().int().nullable(),
+    needed: external_exports.string(),
+    found: external_exports.string().nullable(),
+    suggestion: external_exports.string().nullable(),
+    suggestionSource: external_exports.string().nullable(),
+    skill: external_exports.string().nullable(),
+    at: external_exports.string()
+  }).nullable(),
+  dismissal: external_exports.object({ reason: external_exports.string(), at: external_exports.string() }).nullable().default(null),
+  /** The proposal that says it closes the gap, with where that proposal stands. */
+  proposal: external_exports.object({
+    id: external_exports.string(),
+    title: external_exports.string().nullable(),
+    url: external_exports.string().nullable(),
+    status: external_exports.enum(["open", "recorded", "merged", "rejected"])
+  }).nullable().default(null)
+});
+var PlumGapReportResponseSchema = external_exports.object({
+  gap: PlumGapSchema,
+  reportId: external_exports.string(),
+  /** True when the gap was already there, so this report raised its count. */
+  joined: external_exports.boolean(),
+  /** True when this reportKey was sent before: nothing was added. */
+  repeated: external_exports.boolean()
+});
+var PlumGapListResponseSchema = external_exports.object({ gaps: external_exports.array(PlumGapSchema) });
+var PlumGapDismissRequestSchema = external_exports.strictObject({
+  reason: external_exports.string().trim().min(1).max(2e3).describe("Why it is not worth fixing, for the next agent that hits it.")
+});
+var PlumGapStatsSchema = external_exports.object({
+  days: external_exports.number().int(),
+  since: external_exports.string(),
+  /** Reports sent in the window, and how many of them joined a gap that already existed. */
+  reports: external_exports.number().int(),
+  joined: external_exports.number().int(),
+  /** Gaps first seen in the window, by where each stands now. */
+  gaps: external_exports.object({
+    opened: external_exports.number().int(),
+    open: external_exports.number().int(),
+    proposed: external_exports.number().int(),
+    fixed: external_exports.number().int(),
+    dismissed: external_exports.number().int()
+  }),
+  /** Gaps open now, whenever they were first seen. */
+  openNow: external_exports.number().int()
 });
 var PlumProposalFileSchema = PlumProposalChangeSchema.extend({
   /** The file on main, or null when the proposal adds it. */
@@ -25547,6 +25643,7 @@ var execBash = {
     )
   }
 };
+var gapId = PlumGapIdSchema;
 var ontologyUpdateFiles = external_exports.preprocess(
   parseJson,
   external_exports.array(
@@ -25570,7 +25667,50 @@ var proposeOntologyUpdate = {
     title: external_exports.string().trim().min(1).max(200).describe("What the change does, in a few words."),
     rationale: external_exports.string().trim().min(1).max(4e3).describe(`The pull request description the reviewer reads. ${PLUM_RATIONALE_TEXT}`),
     files: ontologyUpdateFiles,
-    target: ontologyTarget
+    target: ontologyTarget,
+    gapIds: external_exports.preprocess(parseJson, external_exports.array(gapId).max(PLUM_UPDATE_MAX_FILES)).optional().describe(
+      "The ids of the open gaps this update closes, from list_ontology_gaps. Each shows as proposed while the update is in review and as fixed once it merges. Name a gap only when the files settle it."
+    )
+  }
+};
+var flagOntologyGap = {
+  name: "flag_ontology_gap",
+  title: "Flag an ontology gap",
+  description: `Record that the work in hand needed a fact the ontology did not have, left OPEN, or had wrong or out of date. It changes no file and opens no proposal: it adds one sighting to the workspace's list of gaps, where the same line or subject seen again raises one gap's count, so people see which missing facts work keeps needing. Every role may flag. Flag only a fact this piece of work depended on, never every OPEN line a file holds. Call list_ontology_gaps first: when the gap is listed, pass its id as sameAs. A wrong or out-of-date gap quotes the line that is wrong. One person may send ${PLUM_GAP_REPORTS_PER_DAY} a day. When the answer says the gap was not recorded, carry on with the work and name the gap in what you tell the person.`,
+  inputSchema: {
+    kind: external_exports.enum(PLUM_GAP_KINDS).describe(
+      "missing: no file states the fact, or its line is OPEN. wrong: a line states it and a source disagrees. out_of_date: a line was right once and a newer source replaces it."
+    ),
+    subject: external_exports.string().trim().min(1).max(200).describe('The fact in a few words, e.g. "Who signs the renewal".'),
+    needed: external_exports.string().trim().min(1).max(1e3).describe("What the work needed the fact for, in a sentence."),
+    path: external_exports.string().trim().min(1).max(300).optional().describe("The ontology file the fact belongs in or the line is in, as list_ontology_files names it."),
+    line: external_exports.string().trim().min(1).max(2e3).optional().describe(
+      "The line exactly as the file has it, e.g. the OPEN line. Needs path. Required for wrong and out_of_date."
+    ),
+    lineNumber: int2(external_exports.number().min(1)).optional().describe("The number of that line in the file today."),
+    found: external_exports.string().trim().min(1).max(1e3).optional().describe("What the ontology said or lacked."),
+    suggestion: external_exports.string().trim().min(1).max(2e3).optional().describe("What the line should say, when a source says it. Never a guess."),
+    suggestionSource: external_exports.string().trim().min(1).max(500).optional().describe("What backs the suggestion: the meeting note id and line, or the file and line."),
+    skill: external_exports.string().trim().min(1).max(60).optional().describe("The skill that was running, e.g. brief."),
+    sameAs: gapId.optional().describe("The id of the listed gap this is another sighting of.")
+  }
+};
+var listOntologyGaps = {
+  name: "list_ontology_gaps",
+  title: "List ontology gaps",
+  description: `The gaps agents flagged in this workspace's ontology, the most seen first (up to ${PLUM_GAP_LIST_LIMIT}): what each is, the file and line, how many times work needed it and what for, and where it stands (open; proposed: an update in review says it closes it; fixed: that update merged; dismissed: a person decided it is not worth fixing, with the reason). Read it before flagging, so a repeat joins the gap that is there, and before proposing an update, so the update names the gaps it closes. Read-only.`,
+  inputSchema: {
+    status: external_exports.enum([...PLUM_GAP_STATUSES, "all"]).optional().describe("Only gaps in this status; open when omitted, all for every gap."),
+    path: external_exports.string().trim().min(1).max(300).optional().describe("Only gaps on this ontology file.")
+  }
+};
+var dismissOntologyGap = {
+  name: "dismiss_ontology_gap",
+  title: "Dismiss an ontology gap",
+  description: "Mark one gap from list_ontology_gaps as not worth fixing, with the reason the next agent that meets it will read. Only on the say-so of the person in this conversation, in their words; never to tidy the list. The sightings stay, and later ones still count. Editors and admins only.",
+  inputSchema: {
+    id: gapId.describe("The gap id from list_ontology_gaps."),
+    reason: external_exports.string().trim().min(1).max(2e3).describe("Why it is not worth fixing, as the person gave it.")
   }
 };
 var listOntologyUpdates = {
@@ -25991,6 +26131,9 @@ var ALL_TOOL_CONTRACTS = [
   resolvePerson,
   reviewOntologyUpdate,
   rejectOntologyUpdate,
+  flagOntologyGap,
+  listOntologyGaps,
+  dismissOntologyGap,
   getDiscovery,
   getDiscoveryRun,
   saveDiscoveryIntake,
@@ -26412,6 +26555,103 @@ function createDiscoveryHandlers(client, parse3) {
   };
 }
 
+// src/gapTools.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+var text3 = (value) => ({ content: [{ type: "text", text: value }] });
+var failure3 = (message) => ({ content: [{ type: "text", text: message }], isError: true });
+var shorten2 = (value, max = 160) => value.length > max ? `${value.slice(0, max - 1)}\u2026` : value;
+var times = (count2) => count2 === 1 ? "once" : `${count2} times`;
+var bare = (value) => value.replace(/[.\s]+$/, "");
+var OLDER_APP = "This app does not record ontology gaps yet; it needs an update.";
+var transient = (error62) => error62 instanceof ApiError && (error62.status === 0 || error62.status >= 500 || ["UNAVAILABLE", "SERVICE_UNAVAILABLE"].includes(error62.code));
+function place(gap) {
+  if (!gap.path) return "no file";
+  return gap.latest?.lineNumber ? `${gap.path}:${gap.latest.lineNumber}` : gap.path;
+}
+function standing(gap) {
+  const since = gap.reportsSince ? ` It was seen ${times(gap.reportsSince)} since.` : "";
+  if (gap.status === "dismissed")
+    return `A person dismissed it${gap.dismissal ? `: ${bare(shorten2(gap.dismissal.reason, 200))}` : ""}.${since}`;
+  if (gap.status === "proposed")
+    return `An update in review says it closes it${gap.proposal ? ` (${gap.proposal.id}${gap.proposal.title ? `, "${shorten2(gap.proposal.title, 80)}"` : ""})` : ""}.${since}`;
+  if (gap.status === "fixed")
+    return `A merged update said it closed it${gap.proposal ? ` (${gap.proposal.id})` : ""}.${since}${gap.reportsSince ? " Read the file again: if the fact is still not there, say so to the person." : ""}`;
+  return gap.proposal?.status === "rejected" ? `An update that named it was rejected (${gap.proposal.id}); review_ontology_update shows why.` : null;
+}
+function gapLines(gap) {
+  const latest = gap.latest;
+  const note = standing(gap);
+  return [
+    `- ${gap.id} \xB7 ${gap.kind} \xB7 ${gap.status} \xB7 seen ${times(gap.reports)}, last ${gap.lastSeenAt.slice(0, 10)}${latest?.skill ? ` by ${latest.skill}` : ""} \xB7 ${place(gap)}`,
+    `  ${gap.subject}${gap.line ? ` \xB7 line: ${shorten2(gap.line, 200)}` : ""}`,
+    ...latest ? [`  Needed: ${shorten2(latest.needed, 240)}`] : [],
+    ...latest?.suggestion ? [
+      `  Suggested: ${shorten2(latest.suggestion, 240)}${latest.suggestionSource ? ` (from ${shorten2(latest.suggestionSource, 120)})` : ""}`
+    ] : [],
+    ...note ? [`  ${note}`] : []
+  ];
+}
+function createGapHandlers(client, parse3) {
+  return {
+    async flag_ontology_gap(args) {
+      const { sameAs, ...report } = args;
+      const body = { ...report, ...sameAs ? { sameAs } : {}, reportKey: `plugin-${randomUUID2()}` };
+      const notRecorded = (why) => failure3(
+        `Not recorded: ${why} Carry on with the work, and name this gap in what you tell the person, under a line that says it was not recorded: ${report.subject}${report.path ? ` (${report.path})` : ""}.`
+      );
+      let answer;
+      try {
+        answer = await client.post("/plum/gaps", body).catch((error62) => {
+          if (!transient(error62)) throw error62;
+          return client.post("/plum/gaps", body);
+        });
+      } catch (error62) {
+        if (!(error62 instanceof ApiError)) throw error62;
+        if (error62.code === "NOT_FOUND" && !sameAs) return notRecorded(OLDER_APP);
+        if (error62.code === "RATE_LIMITED") return notRecorded(error62.message);
+        if (transient(error62)) return notRecorded(`the app could not be reached twice (${error62.code}).`);
+        throw error62;
+      }
+      const { gap, joined, repeated: repeated2 } = parse3(PlumGapReportResponseSchema, answer);
+      const note = standing(gap);
+      return text3(
+        [
+          `Recorded "${gap.subject}" (${place(gap)}) as ${gap.id}: ${repeated2 ? `already sent, still seen ${times(gap.reports)}` : joined ? `it joined a gap that was there, now seen ${times(gap.reports)}` : "a new gap, seen once"}. Nothing in the ontology changed.`,
+          ...note ? [note] : []
+        ].join("\n")
+      );
+    },
+    async list_ontology_gaps(args) {
+      const { status, path: path9 } = args;
+      let answer;
+      try {
+        answer = await client.get("/plum/gaps", { status, path: path9 });
+      } catch (error62) {
+        if (!(error62 instanceof ApiError) || error62.code !== "NOT_FOUND") throw error62;
+        return text3(`${OLDER_APP} Carry on without the list.`);
+      }
+      const { gaps } = parse3(PlumGapListResponseSchema, answer);
+      const which = status === "all" ? "" : ` ${status ?? "open"}`;
+      const where = path9 ? ` on ${path9}` : "";
+      if (!gaps.length) return text3(`No${which} gaps${where} in this workspace's ontology.`);
+      return text3(
+        [
+          `Ontology gaps (${gaps.length}${which}${where}), the most seen first:`,
+          ...gaps.flatMap(gapLines),
+          "flag_ontology_gap with sameAs adds a sighting to one of these; propose_ontology_update with gapIds names the ones an update closes."
+        ].join("\n")
+      );
+    },
+    async dismiss_ontology_gap(args) {
+      const { id, reason } = args;
+      const gap = parse3(PlumGapSchema, await client.post(`/plum/gaps/${encodeURIComponent(id)}/dismiss`, { reason }));
+      return text3(
+        `Dismissed "${gap.subject}" (${gap.id}, seen ${times(gap.reports)}): ${bare(shorten2(gap.dismissal?.reason ?? reason, 200))}. Its sightings stay, and a later one still counts.`
+      );
+    }
+  };
+}
+
 // src/lineage.ts
 var SOURCES_CONTEXT = [
   "About this business's sources:",
@@ -26419,8 +26659,8 @@ var SOURCES_CONTEXT = [
   "- A meeting note is informal and dated, and can be newer than the ontology. Notes are machine transcribed, so names of people, companies and tools can be misheard. When a note disagrees with a file, /plum:improve proposes the change.",
   "- The ids in files and notes (clm_, src_, not_), commits and line numbers are for tracing a statement when someone asks where it comes from."
 ].join("\n");
-function numberLines(text4) {
-  const lines = text4.replace(/\r\n/g, "\n").split("\n");
+function numberLines(text5) {
+  const lines = text5.replace(/\r\n/g, "\n").split("\n");
   if (lines.at(-1) === "") lines.pop();
   const width = String(lines.length).length;
   return lines.map((line, index) => `${String(index + 1).padStart(width)}	${line}`).join("\n");
@@ -26709,6 +26949,7 @@ var DISCOVERY_TOOLS = /* @__PURE__ */ new Set([
   "answer_discovery_question",
   "send_discovery_message"
 ]);
+var GAP_TOOLS = /* @__PURE__ */ new Set(["flag_ontology_gap", "list_ontology_gaps", "dismiss_ontology_gap"]);
 var RECORD_TOOLS = /* @__PURE__ */ new Set(["get_imported_model", "search_entities", "aggregate_records", "export_records"]);
 var ARTIFACT_TOOLS = /* @__PURE__ */ new Set([
   "list_artifacts",
@@ -26743,10 +26984,14 @@ function nextStep(error62, tool) {
         return "Next: starting discovery, saving its intake, answering its questions and messaging it take an admin of the workspace; whoami shows the role. Reading (get_discovery, the lists) is open to everyone.";
       if (ARTIFACT_TOOLS.has(tool))
         return "Next: only the owner of an artifact changes, publishes or takes it down, and viewers make none. get_artifact names the owner; ask them, or create_artifact from it as a new one the person owns.";
+      if (GAP_TOOLS.has(tool))
+        return "Next: dismissing a gap takes an editor or admin of the workspace; whoami shows the role. Flagging and listing gaps are open to everyone. Tell the person the gap is still listed.";
       return `Next: this account may not do that here. whoami shows its role and workspace; if the work belongs to another organization, list_organizations and ${platform.setupHint} org move the plugin. Otherwise a workspace admin has to make the change.`;
     case "NOT_FOUND":
       if (ARTIFACT_TOOLS.has(tool))
         return `Next: check the id: list_artifacts lists this workspace's artifacts, and list_artifacts with workspaces "others" the other workspaces of this organization (ask the person before switch_workspace). It may also live in another organization (list_organizations).`;
+      if (GAP_TOOLS.has(tool))
+        return 'Next: check the gap id: list_ontology_gaps with status "all" lists every gap of this workspace. A gap belongs to the workspace that flagged it. If the list says the app does not record gaps yet, carry on and name the gap to the person.';
       return `Next: check the id: ${listing}. It may also live in another organization (list_organizations).`;
     case "CONFLICT":
       if (tool === "request_ontology_draft")
@@ -26761,6 +27006,8 @@ function nextStep(error62, tool) {
         return "Next: the artifact changed since the revision you read. get_artifact again, tell the person what changed, and make the change against the new revision.";
       return `Next: someone else saved first. ${reread}`;
     case "INVALID_REQUEST":
+      if (GAP_TOOLS.has(tool))
+        return "Next: fix the part the message names and call again. A wrong or out_of_date gap quotes its line, and a line needs its path.";
       if (REPOSITORY_TOOLS.has(tool))
         return "Next: fix the file the message names (its path, size, frontmatter or metric), preview_ontology_update again, and propose again.";
       return RECORD_TOOLS.has(tool) || tool.includes("ontology") ? "Next: fix the part the message names and call again; get_imported_model has the real type and field names." : "Next: fix the part the message names and call again.";
@@ -26826,12 +27073,12 @@ function capText(tool, value, budget = OUTPUT_BUDGET, directory = path5.join(os4
 }
 
 // src/toolHandlers.ts
-var text3 = (value) => ({ content: [{ type: "text", text: value }] });
+var text4 = (value) => ({ content: [{ type: "text", text: value }] });
 var structured2 = (value, data) => ({
   content: [{ type: "text", text: value }],
   structuredContent: data
 });
-var failure3 = (message) => ({ content: [{ type: "text", text: message }], isError: true });
+var failure4 = (message) => ({ content: [{ type: "text", text: message }], isError: true });
 async function resolveType(client, requested, connectionId) {
   const found = [];
   let cursor;
@@ -26864,7 +27111,7 @@ var ARTIFACT_ID_TOOLS = /* @__PURE__ */ new Set([
   "unpublish_artifact"
 ]);
 var ELSEWHERE_HINT = `Not here? list_artifacts with workspaces "others" checks the organization's other workspaces.`;
-var shorten2 = (value, max = 160) => value.length > max ? `${value.slice(0, max - 1)}\u2026` : value;
+var shorten3 = (value, max = 160) => value.length > max ? `${value.slice(0, max - 1)}\u2026` : value;
 var when2 = (iso) => iso.replace("T", " ").replace(/\.\d+Z$/, "Z");
 var scoreMark = (score) => score ? ` \xB7 score ${Math.round(score.total * 8)}/8${score.total < PLUM_SCORE_NEEDS_WORK ? " (needs work)" : ""}` : "";
 function scoreLines(score) {
@@ -26920,6 +27167,7 @@ function createToolHandlers(client, telemetry = telemetryOff) {
   const ontology = async () => parse3(OntologyStateSchema, await client.get("/ontology"));
   const handlers = {
     ...createDiscoveryHandlers(client, parse3),
+    ...createGapHandlers(client, parse3),
     ...createMeetingHandlers(client, parse3),
     async get_ontology() {
       const current = await ontology();
@@ -26927,7 +27175,7 @@ function createToolHandlers(client, telemetry = telemetryOff) {
       const lines = [
         `Ontology \xB7 head revision ${current.revision} \xB7 published version ${current.publishedVersion ?? "none"} \xB7 ${current.versions.length} versions`,
         selection ? `Selection: ${(selection.sources ?? [{ connectionId: selection.connectionId, objects: selection.objects }]).map((source) => `${source.connectionId} [${source.objects.join(", ")}]`).join("; ")}
-Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none (configure_ontology first)",
+Questions: ${shorten3(selection.questions || "(none)", 300)}` : "Selection: none (configure_ontology first)",
         `Settings: autoDraft=${current.settings.autoDraft}${current.settings.pendingSourceChange ? " \xB7 sources changed since a person edited (redraft deferred to you)" : ""}`,
         "",
         "Versions (newest first):",
@@ -26938,20 +27186,20 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
           "",
           "Draft jobs:",
           ...current.jobs.slice(0, 5).map(
-            (job) => `- ${job.id} \xB7 ${job.status}${job.version ? ` \xB7 produced v${job.version}` : ""}${job.error ? ` \xB7 ${shorten2(job.error, 200)}` : ""} \xB7 ${job.attempts.length} attempts`
+            (job) => `- ${job.id} \xB7 ${job.status}${job.version ? ` \xB7 produced v${job.version}` : ""}${job.error ? ` \xB7 ${shorten3(job.error, 200)}` : ""} \xB7 ${job.attempts.length} attempts`
           )
         );
-      return text3(lines.join("\n"));
+      return text4(lines.join("\n"));
     },
     async get_ontology_version(args) {
       const { version: version2 } = args;
       const current = await ontology();
       const found = version2 ? current.versions.find((item) => item.version === version2) : current.versions[0];
       if (!found)
-        return failure3(
+        return failure4(
           version2 ? `No ontology version ${version2}. Versions: ${current.versions.map((item) => item.version).join(", ") || "none"}.` : "No ontology versions yet."
         );
-      return text3(
+      return text4(
         [
           versionLine(found, current.publishedVersion).replace(/^- /, ""),
           `Head revision: ${current.revision} (use as expectedRevision for writes)`,
@@ -26964,7 +27212,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const { expectedRevision: expectedRevision2, markdown } = args;
       const next = parse3(OntologyStateSchema, await client.post("/ontology/save", { expectedRevision: expectedRevision2, markdown }));
       const version2 = next.versions[0];
-      return text3(
+      return text4(
         `Saved ontology draft v${version2.version} (head revision ${next.revision}, ${version2.definitions.length} definitions, ${version2.definitions.filter((definition) => definition.rule.kind === "filter").length} executable). Preview with preview_ontology_publication before publishing.`
       );
     },
@@ -26978,7 +27226,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
           selection: { connectionId: first.connectionId, objects: first.objects, questions, sources }
         })
       );
-      return text3(
+      return text4(
         `Ontology scope saved (head revision ${next.revision}): ${sources.map((source) => `${source.connectionId} [${source.objects.join(", ")}]`).join("; ")}.`
       );
     },
@@ -26986,7 +27234,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const { expectedRevision: expectedRevision2 } = args;
       const next = parse3(OntologyStateSchema, await client.post("/ontology/draft", { expectedRevision: expectedRevision2 }));
       const job = next.jobs[0];
-      return text3(
+      return text4(
         `Draft job ${job?.id ?? "queued"} is ${job?.status ?? "pending"}. Poll get_ontology; a new draft version appears when it succeeds (usually within a few minutes).`
       );
     },
@@ -27015,7 +27263,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         "",
         "Confirm with the person, then call publish_ontology with this previewToken and expectedRevision."
       );
-      return text3(lines.join("\n"));
+      return text4(lines.join("\n"));
     },
     async publish_ontology(args) {
       const { expectedRevision: expectedRevision2, previewToken } = args;
@@ -27023,13 +27271,13 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         OntologyStateSchema,
         await client.post("/ontology/publish", { expectedRevision: expectedRevision2, previewToken })
       );
-      return text3(
+      return text4(
         `Published ontology v${next.publishedVersion} (head revision ${next.revision}). The app now treats it as the live version.`
       );
     },
     async update_ontology_settings(args) {
       const { autoDraft, questions } = args;
-      if (autoDraft === void 0 && questions === void 0) return failure3("Pass autoDraft and/or questions.");
+      if (autoDraft === void 0 && questions === void 0) return failure4("Pass autoDraft and/or questions.");
       const next = parse3(
         OntologyStateSchema,
         await client.post("/ontology/settings", {
@@ -27037,22 +27285,22 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
           ...questions === void 0 ? {} : { questions }
         })
       );
-      return text3(
-        `Settings saved: autoDraft=${next.settings.autoDraft}, questions=${shorten2(next.settings.questions || "(none)", 200)}.`
+      return text4(
+        `Settings saved: autoDraft=${next.settings.autoDraft}, questions=${shorten3(next.settings.questions || "(none)", 200)}.`
       );
     },
     async edit_ontology_entry(args) {
       const { section, name, action, newName, prose, properties } = args;
       if (action === "update" && newName === void 0 && prose === void 0 && properties === void 0)
-        return failure3("Nothing to change: pass newName, prose, and/or properties.");
+        return failure4("Nothing to change: pass newName, prose, and/or properties.");
       const current = await ontology();
       const newest = current.versions[0];
-      if (!newest) return failure3("No ontology versions yet: save one with save_ontology_version or request a draft.");
+      if (!newest) return failure4("No ontology versions yet: save one with save_ontology_version or request a draft.");
       const pending = readPending(client.serviceUrl);
       const base2 = pending ? current.versions.find((item) => item.version === pending.baseVersion) : newest;
       if (!base2) {
         clearPending(client.serviceUrl);
-        return failure3(
+        return failure4(
           `The staged edits were made on version ${pending?.baseVersion}, which no longer exists; they were discarded. Stage the edit again.`
         );
       }
@@ -27062,10 +27310,10 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       try {
         markdown = applyOps(base2.markdown, ops);
       } catch (error62) {
-        return failure3(error62 instanceof Error ? error62.message : "The edit could not be applied.");
+        return failure4(error62 instanceof Error ? error62.message : "The edit could not be applied.");
       }
       if (markdown === applyOps(base2.markdown, pending?.ops ?? []))
-        return failure3("Nothing changed: the entry already reads that way.");
+        return failure4("Nothing changed: the entry already reads that way.");
       writePending(client.serviceUrl, {
         host: new URL(client.serviceUrl).host,
         baseVersion: base2.version,
@@ -27073,7 +27321,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         updatedAt: op.at
       });
       const stale = base2.version !== newest.version ? ` Note: version ${newest.version} was saved since these edits started on v${base2.version}; save_ontology_changes will need rebase.` : "";
-      return text3(
+      return text4(
         [
           `Staged (not saved): ${describeOp(op)}. ${ops.length} change${ops.length === 1 ? "" : "s"} staged on v${base2.version}.${stale}`,
           "",
@@ -27088,23 +27336,23 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
     },
     async show_ontology_changes() {
       const pending = readPending(client.serviceUrl);
-      if (!pending || !pending.ops.length) return text3("No staged ontology changes.");
+      if (!pending || !pending.ops.length) return text4("No staged ontology changes.");
       const current = await ontology();
       const base2 = current.versions.find((item) => item.version === pending.baseVersion);
       if (!base2)
-        return failure3(
+        return failure4(
           `The staged edits were made on version ${pending.baseVersion}, which no longer exists. discard_ontology_changes clears them.`
         );
       let markdown;
       try {
         markdown = applyOps(base2.markdown, pending.ops);
       } catch (error62) {
-        return failure3(
+        return failure4(
           `The staged edits no longer apply: ${error62 instanceof Error ? error62.message : String(error62)}. discard_ontology_changes clears them.`
         );
       }
       const newest = current.versions[0];
-      return text3(
+      return text4(
         [
           `${pending.ops.length} staged change${pending.ops.length === 1 ? "" : "s"} on v${base2.version}${newest.version !== base2.version ? ` (newest is now v${newest.version}; saving needs rebase)` : ""}:`,
           ...pending.ops.map((op, index) => `${index + 1}. ${describeOp(op)} \xB7 ${when2(op.at)}`),
@@ -27119,21 +27367,21 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
     async save_ontology_changes(args) {
       const { expectedRevision: expectedRevision2, rebase } = args;
       const pending = readPending(client.serviceUrl);
-      if (!pending || !pending.ops.length) return failure3("No staged ontology changes to save.");
+      if (!pending || !pending.ops.length) return failure4("No staged ontology changes to save.");
       const current = await ontology();
       if (current.revision !== expectedRevision2)
-        return failure3(
+        return failure4(
           `CONFLICT: the ontology head is at revision ${current.revision}, not ${expectedRevision2}. Re-read get_ontology and retry.`
         );
       const newest = current.versions[0];
       let base2 = current.versions.find((item) => item.version === pending.baseVersion);
       if (!base2)
-        return failure3(
+        return failure4(
           `The staged edits were made on version ${pending.baseVersion}, which no longer exists. Use rebase: true to replay them onto v${newest.version}, or discard them.`
         );
       if (base2.version !== newest.version) {
         if (!rebase)
-          return failure3(
+          return failure4(
             `Version ${newest.version} was saved after these edits were staged on v${base2.version}. Show the person compare_ontology_versions ${base2.version} \u2192 ${newest.version}, then call again with rebase: true to replay the edits onto v${newest.version}, or discard them.`
           );
         base2 = newest;
@@ -27142,21 +27390,21 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       try {
         markdown = applyOps(base2.markdown, pending.ops);
       } catch (error62) {
-        return failure3(
+        return failure4(
           `The staged edits do not apply to v${base2.version}: ${error62 instanceof Error ? error62.message : String(error62)}.`
         );
       }
       const next = parse3(OntologyStateSchema, await client.post("/ontology/save", { expectedRevision: expectedRevision2, markdown }));
       clearPending(client.serviceUrl);
       const saved = next.versions[0];
-      return text3(
+      return text4(
         `Saved ontology draft v${saved.version} from v${base2.version} (head revision ${next.revision}) with ${pending.ops.length} change${pending.ops.length === 1 ? "" : "s"}: ${pending.ops.map(describeOp).join("; ")}. ${saved.definitions.length} definitions (${saved.definitions.filter((definition) => definition.rule.kind === "filter").length} executable). preview_ontology_publication then publish_ontology make it live.`
       );
     },
     async discard_ontology_changes() {
       const pending = readPending(client.serviceUrl);
       clearPending(client.serviceUrl);
-      return text3(
+      return text4(
         pending?.ops.length ? `Discarded ${pending.ops.length} staged change${pending.ops.length === 1 ? "" : "s"} (${pending.ops.map(describeOp).join("; ")}). Nothing was saved.` : "No staged ontology changes."
       );
     },
@@ -27166,10 +27414,10 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const older = current.versions.find((item) => item.version === from);
       const newer = to ? current.versions.find((item) => item.version === to) : current.versions[0];
       if (!older || !newer)
-        return failure3(
+        return failure4(
           `Unknown version. Versions: ${current.versions.map((item) => item.version).join(", ") || "none"}.`
         );
-      return text3(
+      return text4(
         unifiedDiff(older.markdown, newer.markdown, {
           before: `ontology v${older.version}`,
           after: `ontology v${newer.version}`
@@ -27226,7 +27474,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
           "Relationships:",
           ...related.map((edge) => `- ${edge.label}: ${edge.sourceTypeId} \u2192 ${edge.targetTypeIds.join(", ")}`)
         );
-      return text3(lines.join("\n"));
+      return text4(lines.join("\n"));
     },
     async search_entities(args) {
       const { typeId, search, limit, cursor } = args;
@@ -27242,7 +27490,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const lines = [
         `Records of ${typeId}${search ? ` matching "${search}"` : ""} (${page2.items.length}${page2.page.hasMore ? ", more available" : ""}):`,
         ...page2.items.map(
-          (entity) => `- ${entity.id} \xB7 "${entity.label}" \xB7 ${shorten2(JSON.stringify(entity.attributes), 240)}`
+          (entity) => `- ${entity.id} \xB7 "${entity.label}" \xB7 ${shorten3(JSON.stringify(entity.attributes), 240)}`
         )
       ];
       if (page2.page.hasMore && page2.page.nextCursor)
@@ -27333,7 +27581,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const snapshot = metadata ? { coverage: metadata.coverage.status, lastSuccessfulSyncAt: metadata.freshness.lastSuccessfulSyncAt } : null;
       fs6.writeFileSync(file2, JSON.stringify({ type: type.nativeName, typeId, fields: fields ?? null, snapshot, rows: rows2 }));
       const columns = [...new Set(rows2.flatMap((row) => Object.keys(row)))];
-      return text3(
+      return text4(
         [
           `Wrote ${rows2.length} ${type.nativeName} record(s) to ${file2}${hasMore ? " (more records exist beyond the limit; the file is a partial export)" : ""}.`,
           `Columns: ${columns.slice(0, 60).join(", ")}${columns.length > 60 ? ", \u2026" : ""}`,
@@ -27350,7 +27598,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
           body = await client.get("/artifacts/elsewhere", { limit: limit ?? 50 });
         } catch (error62) {
           if (!(error62 instanceof ApiError) || error62.code !== "NOT_FOUND") throw error62;
-          return failure3(
+          return failure4(
             "This app cannot look in other workspaces yet. list_workspaces names them; ask the person which one to switch to, and only on a yes call switch_workspace."
           );
         }
@@ -27407,7 +27655,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const artifact = parse3(ArtifactDetailSchema, await client.get(path9));
       const shown = revision && revision !== artifact.revision ? parse3(ArtifactRevisionSchema, await client.get(`${path9}/revisions/${revision}`)) : artifact.latest;
       const { brand } = artifact;
-      return text3(
+      return text4(
         [
           `Artifact ${artifact.id} "${artifact.title}" \xB7 owner ${artifact.ownerSubjectId} \xB7 latest revision ${artifact.revision}${shown.revision !== artifact.revision ? ` (showing revision ${shown.revision})` : ""}.`,
           brand.applied ? `Brand: ${brand.applied.tokens.name}, ${brand.applied.path} at ${brand.applied.commit.slice(0, 12)}. get_artifact_brand reads its guidance.` : "Brand: none; the app draws it in its own style.",
@@ -27439,11 +27687,11 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         await client.get(`/artifacts/${encodeURIComponent(id)}/brand`)
       );
       if (!result.brand)
-        return text3(
+        return text4(
           "This artifact has no brand kit: the playbook has none at skills/brand-kit.md, or it did not read cleanly when the artifact was made. Write the page in a plain, client-ready style of its own."
         );
       const { tokens } = result.brand;
-      return text3(
+      return text4(
         [
           `Brand kit: ${tokens.name} \xB7 ${result.brand.path} at ${result.brand.commit.slice(0, 12)}.`,
           `The app hands the page these CSS custom properties; style with them rather than writing colours or fonts: --brand-accent (${tokens.colors.accent}), --brand-ink, --brand-muted, --brand-surface, --brand-background, --brand-line, --brand-font-heading (${tokens.fonts.heading}), --brand-font-body (${tokens.fonts.body}), --brand-radius, --brand-chart-1 to --brand-chart-${tokens.chart.length}${result.brand.logo ? ", and --brand-logo (a url() for a background image, e.g. above the title)" : ""}.`,
@@ -27456,16 +27704,16 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
     async create_artifact(args) {
       const { template, title, caption, facts, htmlFile, html } = args;
       if ([template, htmlFile, html].filter((value) => value !== void 0).length !== 1)
-        return failure3("Give exactly one of template, htmlFile or html.");
+        return failure4("Give exactly one of template, htmlFile or html.");
       let body;
       if (template === void 0) {
-        if (!title) return failure3("A title is required with a page.");
+        if (!title) return failure4("A title is required with a page.");
         const page2 = readPage(htmlFile, html);
-        if ("problem" in page2) return failure3(page2.problem);
+        if ("problem" in page2) return failure4(page2.problem);
         body = { document: { title, caption: caption ?? "", facts: facts ?? {}, html: page2.html } };
       } else body = { template, ...title ? { title } : {} };
       const artifact = parse3(ArtifactDetailSchema, await client.post("/artifacts", body));
-      return text3(
+      return text4(
         `Created artifact "${artifact.title}" (${artifact.id}, revision 1)${artifact.brand.applied ? `, branded with ${artifact.brand.applied.tokens.name}` : ", unbranded"}. The person owns it and can edit it here: ${pageUrl(client.serviceUrl, "artifacts", { artifactId: artifact.id })}`
       );
     },
@@ -27476,20 +27724,20 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         body = await client.post("/artifacts/external", { title, url: url2 });
       } catch (error62) {
         if (!(error62 instanceof ApiError) || error62.code !== "NOT_FOUND") throw error62;
-        return failure3(
+        return failure4(
           "This app cannot save links to the Artifacts page yet. The person can add it there by hand once the app is updated."
         );
       }
       const added = parse3(ExternalArtifactSchema, body);
-      return text3(
+      return text4(
         `Added "${added.title}" \xB7 ${added.url} to the Artifacts page (${added.id}). Everyone in this workspace sees it beside the artifacts: ${pageUrl(client.serviceUrl, "artifacts")}`
       );
     },
     async save_artifact(args) {
       const { id, expectedRevision: expectedRevision2, title, caption, facts, htmlFile, html } = args;
-      if (htmlFile === void 0 === (html === void 0)) return failure3("Give exactly one of htmlFile or html.");
+      if (htmlFile === void 0 === (html === void 0)) return failure4("Give exactly one of htmlFile or html.");
       const page2 = readPage(htmlFile, html);
-      if ("problem" in page2) return failure3(page2.problem);
+      if ("problem" in page2) return failure4(page2.problem);
       const artifact = parse3(
         ArtifactDetailSchema,
         await client.patch(`/artifacts/${encodeURIComponent(id)}`, {
@@ -27503,13 +27751,13 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         })
       );
       const behind = artifact.publications.filter((link) => link.revision < artifact.revision).length;
-      return text3(
+      return text4(
         `Saved revision ${artifact.revision} of "${artifact.title}".${behind ? ` ${behind === 1 ? "One link still shows" : `${behind} links still show`} an earlier revision until publish_artifact moves it.` : ""} ${pageUrl(client.serviceUrl, "artifacts", { artifactId: artifact.id })}`
       );
     },
     async publish_artifact(args) {
       const { id, expectedRevision: expectedRevision2, recipients, linkId, expiresInDays } = args;
-      if (recipients && linkId) return failure3("Give recipients for new links or a linkId to move one, not both.");
+      if (recipients && linkId) return failure4("Give recipients for new links or a linkId to move one, not both.");
       const path9 = `/artifacts/${encodeURIComponent(id)}/publish`;
       const expiresAt = expiresInDays ? new Date(Date.now() + expiresInDays * 864e5).toISOString() : void 0;
       const extra = expiresAt ? { expiresAt } : {};
@@ -27526,7 +27774,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
           const made = artifact2.publications.find((link2) => link2.path !== null);
           lines.push(`- ${recipient}: ${made ? address(made) : "(no address returned)"} (${made?.id ?? "no id"})`);
         }
-        return text3(
+        return text4(
           [
             `Shared revision ${expectedRevision2} of "${title}" with ${recipients.length} recipient${recipients.length === 1 ? "" : "s"}${expiresInDays ? `, each link working for ${expiresInDays} days` : ""}. Send each person their own link; these addresses are shown only now:`,
             ...lines,
@@ -27539,9 +27787,9 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         await client.post(path9, { expectedRevision: expectedRevision2, ...linkId ? { linkId } : {}, ...extra })
       );
       const link = linkId ? artifact.publications.find((row) => row.id === linkId) : artifact.publication;
-      if (!link) return failure3("The link was not found after publishing; read the artifact with get_artifact.");
+      if (!link) return failure4("The link was not found after publishing; read the artifact with get_artifact.");
       const shown = address(link);
-      return text3(
+      return text4(
         shown ? `Published revision ${link.revision} of "${artifact.title}". Anyone with this link can open it; the address is shown only now: ${shown}` : `The link for ${link.recipient ?? "anyone with the older link"} now shows revision ${link.revision} of "${artifact.title}"; its address is unchanged.`
       );
     },
@@ -27551,7 +27799,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         ArtifactDetailSchema,
         await client.post(`/artifacts/${encodeURIComponent(id)}/unpublish`, linkId ? { linkId } : {})
       );
-      return text3(
+      return text4(
         linkId ? `Revoked the link ${linkId} of "${artifact.title}". ${artifact.publications.length} other link${artifact.publications.length === 1 ? "" : "s"} keep working.` : `Revoked every link of "${artifact.title}". A new link for anyone has a new address.`
       );
     },
@@ -27593,7 +27841,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         total: lines.length,
         text: lines.slice(from - 1, to).map((line, index) => `${String(from + index).padStart(String(to).length)}	${line}`).join("\n")
       } : null;
-      const history = file2.history.slice(0, 5).map((entry) => `- ${when2(entry.date)} \xB7 ${shorten2(entry.message.split("\n")[0] ?? "", 100)}`);
+      const history = file2.history.slice(0, 5).map((entry) => `- ${when2(entry.date)} \xB7 ${shorten3(entry.message.split("\n")[0] ?? "", 100)}`);
       return structured2(
         [
           `${file2.path} at ${file2.ontologyVersion.slice(0, 12)}${part ? `, lines ${part.from} to ${part.to} of ${part.total}` : ""}:`,
@@ -27632,7 +27880,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         ...args
       };
       const result = parse3(PlumOntologyExecResultSchema, await client.post("/plum/exec", body));
-      return text3(
+      return text4(
         [
           `$ ${result.command}   (ontology ${result.ontologyVersion}${result.playbookVersion ? `, playbook ${result.playbookVersion}` : ""}, exit ${result.exitCode})`,
           result.stdout || "(no output)",
@@ -27696,7 +27944,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       });
       const where = describeTarget(recorded.engagement, target);
       const summary = `${counts.added} new, ${counts.changed} changed, ${counts.removed} removed, ${counts.unchanged} unchanged against ontology ${list.ontologyVersion.slice(0, 12)} in ${where}.`;
-      return text3(
+      return text4(
         [
           `Preview of ${files.length} file${files.length === 1 ? "" : "s"}: ${summary}`,
           ...problems.length ? ["", "The repository would refuse this update:", ...problems.map((p) => `- ${p}`)] : [],
@@ -27708,7 +27956,11 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       );
     },
     async propose_ontology_update(args) {
-      const { target: aim = "workspace", ...body } = args;
+      const {
+        target: aim = "workspace",
+        gapIds = [],
+        ...body
+      } = args;
       const recorded = readPreviewTarget(client.serviceUrl);
       const previewed = recorded && (recorded.target ?? "workspace") === aim ? recorded : null;
       const target = previewed ?? await (async () => {
@@ -27716,16 +27968,26 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
         return { engagement: list.engagement, ontologyVersion: list.ontologyVersion };
       })();
       const expected = { engagement: target.engagement, ontologyVersion: target.ontologyVersion };
-      const proposal = parse3(
-        PlumProposalSchema,
-        await client.post("/plum/proposals", { ...body, expected, ...aim === "playbook" ? { target: aim } : {} })
-      );
+      const update = { ...body, expected, ...aim === "playbook" ? { target: aim } : {} };
+      let gapsNamed = gapIds.length > 0;
+      const opened = await client.post("/plum/proposals", gapsNamed ? { ...update, gapIds } : update).catch((error62) => {
+        if (!gapsNamed || !(error62 instanceof ApiError) || error62.code !== "INVALID_REQUEST") throw error62;
+        if (!error62.message.includes("gapIds")) throw error62;
+        gapsNamed = false;
+        return client.post("/plum/proposals", update);
+      });
+      const proposal = parse3(PlumProposalSchema, opened);
       const removed = body.files.filter((file2) => file2.content === null).length;
-      return text3(
+      return text4(
         [
           `Proposed "${proposal.title}" (${body.files.length} file${body.files.length === 1 ? "" : "s"}${removed ? `, ${removed} removed` : ""}) as ${proposal.id} in ${describeTarget(target.engagement, aim)}. ${aim === "playbook" ? "It is waiting for an admin to approve it in the app or on GitHub; every engagement reads it once it merges." : "It is waiting for an editor or admin to approve it in the app; until then the ontology is unchanged."}`,
           ...previewed ? [] : ["No preview was on record, so it was opened against the folder and version the workspace reads now."],
           ...proposal.url ? [`Review: ${proposal.url}`] : [],
+          ...gapsNamed ? [
+            `It names ${gapIds.length} gap${gapIds.length === 1 ? "" : "s"} it closes. list_ontology_gaps with status "proposed" shows the ones it holds: a dismissed gap, or one another update already holds, is left as it was.`
+          ] : gapIds.length ? [
+            "The gaps it closes were not linked: this app does not record ontology gaps yet. Tell the person which gaps the update settles."
+          ] : [],
           "list_ontology_updates shows when it has merged."
         ].join("\n")
       );
@@ -27739,7 +28001,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
       const { proposal } = review;
       const changes = only ? review.changes.filter((change) => change.path === only) : review.changes;
       if (only && !changes.length)
-        return text3(
+        return text4(
           `${proposal.id} does not touch ${only}. Its files: ${review.changes.map((c) => c.path).join(", ") || "none"}.`
         );
       const head = [
@@ -27772,7 +28034,7 @@ Questions: ${shorten2(selection.questions || "(none)", 300)}` : "Selection: none
 ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : unifiedDiff(file2.before, file2.after, { before: `a/${change.path}`, after: `b/${change.path}` })
           );
         }
-      return text3(
+      return text4(
         [
           ...head,
           ...diffs.length ? ["", ...diffs] : [],
@@ -27788,9 +28050,9 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         PlumProposalSchema,
         await client.post(`/plum/proposals/${encodeURIComponent(id)}/reject`, { reason })
       );
-      return text3(
+      return text4(
         [
-          `Rejected ${proposal.id} ("${shorten2(proposal.title, 100)}"), now ${proposal.status}. Its pull request is closed and its branch deleted; the reason stays with it. The approved ontology is unchanged.`,
+          `Rejected ${proposal.id} ("${shorten3(proposal.title, 100)}"), now ${proposal.status}. Its pull request is closed and its branch deleted; the reason stays with it. The approved ontology is unchanged.`,
           "A new proposal with the corrected files is how to try again."
         ].join("\n")
       );
@@ -27802,15 +28064,15 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         await client.get("/plum/proposals")
       ).proposals;
       const proposals = status ? all.filter((item) => item.status === status) : all;
-      if (!all.length) return text3("No ontology updates yet in this workspace.");
-      if (!proposals.length) return text3(`No ${status} ontology updates in this workspace (${all.length} in all).`);
-      return text3(
+      if (!all.length) return text4("No ontology updates yet in this workspace.");
+      if (!proposals.length) return text4(`No ${status} ontology updates in this workspace (${all.length} in all).`);
+      return text4(
         [
           `Ontology updates (${proposals.length}, newest first):`,
           ...proposals.map(
-            (item) => `- ${item.id} \xB7 ${item.status} \xB7 ${item.kind} \xB7 "${shorten2(item.title, 100)}" \xB7 ${when2(item.createdAt)}${scoreMark(item.score)}${item.engagement ? ` \xB7 in ${item.engagement}` : ""}${item.url ? ` \xB7 ${item.url}` : ""}${item.automatic ? "\n  applied automatically by a meeting import, without review" : ""}${item.rejectionReason ? `
-  ${item.automatic ? "undone" : "rejected"} because: ${shorten2(item.rejectionReason, 300)}` : ""}${item.leftOut.map((file2) => `
-  left out ${file2.path}: ${shorten2(file2.reason, 200)}`).join("")}`
+            (item) => `- ${item.id} \xB7 ${item.status} \xB7 ${item.kind} \xB7 "${shorten3(item.title, 100)}" \xB7 ${when2(item.createdAt)}${scoreMark(item.score)}${item.engagement ? ` \xB7 in ${item.engagement}` : ""}${item.url ? ` \xB7 ${item.url}` : ""}${item.automatic ? "\n  applied automatically by a meeting import, without review" : ""}${item.rejectionReason ? `
+  ${item.automatic ? "undone" : "rejected"} because: ${shorten3(item.rejectionReason, 300)}` : ""}${item.leftOut.map((file2) => `
+  left out ${file2.path}: ${shorten3(file2.reason, 200)}`).join("")}`
           ),
           "An editor or admin approves open updates in the app. Updates opened for another engagement folder are listed in that workspace."
         ].join("\n")
@@ -27837,11 +28099,11 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         await client.post("/plum/tools/resolve_person", { name })
       );
       if (!result.people.length)
-        return text3(
+        return text4(
           `The people directory of this engagement holds no one matching "${name}". A name heard in a meeting can be misspelled; try part of it.`
         );
       const side = { ours: "our side", client: "the client's side", unknown: "side unknown (no email on record)" };
-      return text3(
+      return text4(
         [
           `${result.people.length} in the people directory match "${name}":`,
           ...result.people.map(
@@ -27936,7 +28198,7 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
     async link_granola_note(args) {
       const { note } = args;
       const linked = parse3(GranolaLinkedNoteSchema, await client.post("/granola/notes", { note }));
-      return text3(
+      return text4(
         `Linked "${linked.title ?? "(untitled)"}" (${when2(linked.meetingAt)}, ${linked.noteId}) to this project. get_granola_note reads it.`
       );
     },
@@ -27946,7 +28208,7 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         external_exports.object({ noteId: external_exports.string(), unlinked: external_exports.boolean() }),
         await client.delete(`/granola/notes/${encodeURIComponent(noteId)}`)
       );
-      return text3(
+      return text4(
         result.unlinked ? `Unlinked ${noteId} from this project. It stays in Granola.` : `${noteId} was not linked to this project, so nothing changed.`
       );
     },
@@ -27984,11 +28246,11 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         await client.post("/plugin/organizations/switch", { organizationId, ...label2 ? { label: label2 } : {} })
       );
       if (result.status === "already-current")
-        return text3(
+        return text4(
           `Already working in ${result.organization.name} (workspace ${result.organization.workspaceId}). Nothing changed.`
         );
       if (result.token) saveToken(result.token);
-      return text3(
+      return text4(
         [
           `Switched to ${result.organization.name} (workspace ${result.organization.workspaceId}, ${result.organization.role}). Every tool now reads and writes that organization.`,
           "The browser does not follow on its own: pick the same organization in the app's switcher to watch the plugin work.",
@@ -28022,9 +28284,9 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         await client.post("/plugin/workspaces/switch", { workspaceId, ...label2 ? { label: label2 } : {} })
       );
       if (result.status === "already-current")
-        return text3(`Already working in ${result.workspace.name} (workspace ${result.workspace.id}). Nothing changed.`);
+        return text4(`Already working in ${result.workspace.name} (workspace ${result.workspace.id}). Nothing changed.`);
       if (result.token) saveToken(result.token);
-      return text3(
+      return text4(
         [
           `Switched to ${result.workspace.name} (workspace ${result.workspace.id}${result.workspace.kind === "organization" ? ", the organization workspace, reads organization/" : result.workspace.engagement ? `, reads engagements/${result.workspace.engagement}` : ""}). Every tool now reads and writes that workspace, and later requests in this session act there until another workspace is named.`,
           "The browser does not follow on its own: pick the same workspace in the sidebar to watch the plugin work.",
@@ -28076,24 +28338,24 @@ ${file2.after ?? ""}` : file2.after === null ? `--- ${change.path} (deleted)` : 
         } catch (error62) {
           if (error62 instanceof external_exports.ZodError)
             return done(
-              failure3(
+              failure4(
                 `Invalid arguments for ${contract.name}: ${error62.issues.map((issue2) => `${issue2.path.join(".") || "(root)"}: ${issue2.message}`).join("; ")}`
               ),
               "invalid-arguments"
             );
           if (error62 instanceof ApiError) {
             const elsewhere = await artifactElsewhere(error62, contract.name, args);
-            if (elsewhere) return done(failure3(elsewhere), error62.code);
+            if (elsewhere) return done(failure4(elsewhere), error62.code);
             const next = nextStep(error62, contract.name);
             return done(
-              failure3(
+              failure4(
                 `${error62.code}: ${error62.message}${error62.requestId ? ` (request ${error62.requestId})` : ""}${next ? `
 ${next}` : ""}`
               ),
               error62.code
             );
           }
-          return done(failure3(error62 instanceof Error ? error62.message : String(error62)), "unexpected");
+          return done(failure4(error62 instanceof Error ? error62.message : String(error62)), "unexpected");
         }
       }
     };
@@ -28180,13 +28442,13 @@ if (process.env.VITEST === void 0) {
         return;
       }
       if (!positional[0]) throw new UsageError("Pass a tool name, or --list.");
-      const { text: text4, isError } = await runTool(positional[0], positional[1], handlers);
+      const { text: text5, isError } = await runTool(positional[0], positional[1], handlers);
       await telemetry.flush();
       if (isError) {
-        console.error(text4);
+        console.error(text5);
         process.exit(1);
       }
-      console.log(text4);
+      console.log(text5);
     }
   );
 }

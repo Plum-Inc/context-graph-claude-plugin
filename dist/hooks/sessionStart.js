@@ -19678,7 +19678,7 @@ function date4(params) {
 }
 
 // ../../packages/shared/src/schemas/core.ts
-var CONTRACT_VERSION = "1.82.0";
+var CONTRACT_VERSION = "1.83.0";
 var SOURCE_PROVIDERS = ["salesforce", "codebase", "postgres", "notion", "website", "granola"];
 var SourceProviderSchema = external_exports.enum(SOURCE_PROVIDERS);
 var SOURCE_SCOPES = ["organization", "workspace", "either"];
@@ -22038,6 +22038,7 @@ var PLUM_UPDATE_FILE_MAX_CHARS = 6e4;
 var PLUM_UPDATE_MAX_CHARS = 5e5;
 var PLUM_UPDATE_LIMITS_TEXT = `At most ${PLUM_UPDATE_MAX_FILES} files, ${PLUM_UPDATE_FILE_MAX_CHARS.toLocaleString("en-US")} characters per file and ${PLUM_UPDATE_MAX_CHARS.toLocaleString("en-US")} characters in all.`;
 var PLUM_RATIONALE_TEXT = 'Write three Markdown sections, in this order: "## Before" (what the ontology says now), "## What changed" (one bullet per change) and "## Why" (the reason, and the sources: document names, meeting dates, who said it). Use short sentences in the active voice, one idea in each (ASD-STE100 style). Leave out filler and detail that the diff shows. Plain text without these sections goes under Why, with the changed files listed for you.';
+var PlumGapIdSchema = external_exports.string().regex(/^gap_[0-9a-f]{64}$/, "A gap id is gap_ and 64 hex characters.");
 var PlumOntologyUpdateRequestSchema = external_exports.strictObject({
   title: external_exports.string().trim().min(1).max(200).describe("What the change does, in a few words."),
   rationale: external_exports.string().trim().min(1).max(4e3).describe(`The pull request description the reviewer reads before approving. ${PLUM_RATIONALE_TEXT}`),
@@ -22059,7 +22060,12 @@ var PlumOntologyUpdateRequestSchema = external_exports.strictObject({
    * Where the update lands (1.36.0): the workspace's own ontology (the default) or the firm's playbook at the root of
    * the shared repository. A playbook update takes an admin and never touches engagements/.
    */
-  target: PlumOntologyTargetSchema.optional()
+  target: PlumOntologyTargetSchema.optional(),
+  /**
+   * The gaps this update closes (1.83.0, docs/ontology-gaps/SPEC.md): each is linked to the proposal, unless it is
+   * dismissed or already has a proposal that is open or merged.
+   */
+  gapIds: external_exports.array(PlumGapIdSchema).max(PLUM_UPDATE_MAX_FILES).optional()
 });
 var PlumProposalChangeSchema = PlumOntologyEntrySchema.extend({
   status: external_exports.enum(["added", "modified", "deleted"])
@@ -22170,6 +22176,94 @@ var PlumIngestStatsSchema = external_exports.object({
       at: external_exports.string()
     })
   )
+});
+var PLUM_GAP_KINDS = ["missing", "wrong", "out_of_date"];
+var PLUM_GAP_STATUSES = ["open", "proposed", "fixed", "dismissed"];
+var PlumGapReportRequestSchema = external_exports.strictObject({
+  /** Made once per call by the caller: a repeat with the same key is the same report and counts once. */
+  reportKey: external_exports.string().min(8).max(200),
+  kind: external_exports.enum(PLUM_GAP_KINDS),
+  /** The fact, in a few words: what a list of gaps shows, and what a gap with no line is told apart by. */
+  subject: external_exports.string().trim().min(1).max(200),
+  path: external_exports.string().trim().min(1).max(300).nullable().default(null),
+  /** The line as the file has it. A wrong or out-of-date gap always names one. */
+  line: external_exports.string().trim().min(1).max(2e3).nullable().default(null),
+  lineNumber: external_exports.number().int().min(1).nullable().default(null),
+  needed: external_exports.string().trim().min(1).max(1e3),
+  found: external_exports.string().trim().min(1).max(1e3).nullable().default(null),
+  suggestion: external_exports.string().trim().min(1).max(2e3).nullable().default(null),
+  suggestionSource: external_exports.string().trim().min(1).max(500).nullable().default(null),
+  skill: external_exports.string().trim().min(1).max(60).nullable().default(null),
+  /** The gap this report repeats, when the caller matched it against the list; then the key is not derived. */
+  sameAs: PlumGapIdSchema.nullable().default(null)
+}).refine((report) => report.line === null || report.path !== null, {
+  path: ["path"],
+  message: "A report that quotes a line names the file the line is in."
+}).refine((report) => report.kind === "missing" || report.line !== null, {
+  path: ["line"],
+  message: "A wrong or out-of-date report quotes the line that is wrong."
+});
+var PlumGapSchema = external_exports.object({
+  id: external_exports.string(),
+  kind: external_exports.enum(PLUM_GAP_KINDS),
+  status: external_exports.enum(PLUM_GAP_STATUSES),
+  /** The name of the folder the workspace read when the gap was first seen; null at the repository root. */
+  engagement: external_exports.string().nullable(),
+  subject: external_exports.string(),
+  path: external_exports.string().nullable(),
+  line: external_exports.string().nullable(),
+  /** How many times it was reported, and how many of those came after it was dismissed or a proposal was linked. */
+  reports: external_exports.number().int(),
+  reportsSince: external_exports.number().int().default(0),
+  firstSeenAt: external_exports.string(),
+  lastSeenAt: external_exports.string(),
+  /** The newest report, for what the work needed. */
+  latest: external_exports.object({
+    lineNumber: external_exports.number().int().nullable(),
+    needed: external_exports.string(),
+    found: external_exports.string().nullable(),
+    suggestion: external_exports.string().nullable(),
+    suggestionSource: external_exports.string().nullable(),
+    skill: external_exports.string().nullable(),
+    at: external_exports.string()
+  }).nullable(),
+  dismissal: external_exports.object({ reason: external_exports.string(), at: external_exports.string() }).nullable().default(null),
+  /** The proposal that says it closes the gap, with where that proposal stands. */
+  proposal: external_exports.object({
+    id: external_exports.string(),
+    title: external_exports.string().nullable(),
+    url: external_exports.string().nullable(),
+    status: external_exports.enum(["open", "recorded", "merged", "rejected"])
+  }).nullable().default(null)
+});
+var PlumGapReportResponseSchema = external_exports.object({
+  gap: PlumGapSchema,
+  reportId: external_exports.string(),
+  /** True when the gap was already there, so this report raised its count. */
+  joined: external_exports.boolean(),
+  /** True when this reportKey was sent before: nothing was added. */
+  repeated: external_exports.boolean()
+});
+var PlumGapListResponseSchema = external_exports.object({ gaps: external_exports.array(PlumGapSchema) });
+var PlumGapDismissRequestSchema = external_exports.strictObject({
+  reason: external_exports.string().trim().min(1).max(2e3).describe("Why it is not worth fixing, for the next agent that hits it.")
+});
+var PlumGapStatsSchema = external_exports.object({
+  days: external_exports.number().int(),
+  since: external_exports.string(),
+  /** Reports sent in the window, and how many of them joined a gap that already existed. */
+  reports: external_exports.number().int(),
+  joined: external_exports.number().int(),
+  /** Gaps first seen in the window, by where each stands now. */
+  gaps: external_exports.object({
+    opened: external_exports.number().int(),
+    open: external_exports.number().int(),
+    proposed: external_exports.number().int(),
+    fixed: external_exports.number().int(),
+    dismissed: external_exports.number().int()
+  }),
+  /** Gaps open now, whenever they were first seen. */
+  openNow: external_exports.number().int()
 });
 var PlumProposalFileSchema = PlumProposalChangeSchema.extend({
   /** The file on main, or null when the proposal adds it. */
@@ -25336,6 +25430,22 @@ async function checkWorkspaces(timeoutMs = 4e3) {
     return null;
   }
 }
+async function checkOpenGaps(timeoutMs = 4e3) {
+  const config2 = getConfig();
+  if (!config2.token) return null;
+  try {
+    return parseResponse(
+      PlumGapStatsSchema,
+      await createApiClient(platform, getVersion(), { config: config2, timeoutMs }).get("/plum/gaps/stats")
+    ).openNow;
+  } catch {
+    return null;
+  }
+}
+function describeGaps(open2) {
+  if (!open2) return null;
+  return `[plum] ${open2} open gap${open2 === 1 ? "" : "s"} in this workspace's ontology: ${open2 === 1 ? "a fact" : "facts"} work needed and did not find. list_ontology_gaps shows ${open2 === 1 ? "it" : "them"}; /plum:improve proposes the fix.`;
+}
 async function offerSignIn(connection, timeoutMs = 4e3) {
   if (connection.state !== "signed-out") return null;
   const config2 = getConfig();
@@ -25433,15 +25543,16 @@ function defaultSpawnUpdate() {
   const entry = path7.join(PLUGIN_ROOT, "dist", "commands", "update.js");
   spawn(process.execPath, [entry, "--auto"], { detached: true, stdio: "ignore" }).unref();
 }
-function sessionContext(messages, workspaces = null) {
+function sessionContext(messages, workspaces = null, gaps = null) {
   const banner = messages[0] ?? "";
-  if (banner.includes("Connected to")) return [banner, workspaceContext(workspaces), SOURCES_CONTEXT].join("\n");
+  if (banner.includes("Connected to"))
+    return [banner, workspaceContext(workspaces), ...gaps ? [gaps] : [], SOURCES_CONTEXT].join("\n");
   if (banner.includes("Open this link"))
     return `${banner}
 The link is valid for ten minutes. Once the person approves it in the browser, the plugin's tools connect on their next call: no restart and no command. If it expired, ${platform.loginHint} makes a new one. Never invent a different link.`;
   return banner;
 }
-async function sessionStartMessages(update = () => checkForUpdate(getVersion(), platform, readBuildInfo(PLUGIN_ROOT)?.gitSha), connection = () => checkConnection(), organizations = () => checkOrganizations(), startUpdate = () => startBackgroundUpdate(), defaultWorkspace = applyDefaultWorkspace, workspaces = () => checkWorkspaces(), signIn = offerSignIn) {
+async function sessionStartMessages(update = () => checkForUpdate(getVersion(), platform, readBuildInfo(PLUGIN_ROOT)?.gitSha), connection = () => checkConnection(), organizations = () => checkOrganizations(), startUpdate = () => startBackgroundUpdate(), defaultWorkspace = applyDefaultWorkspace, workspaces = () => checkWorkspaces(), signIn = offerSignIn, openGaps = () => checkOpenGaps()) {
   const messages = [];
   const [connected, available, orgs] = await Promise.all([
     connection().catch(() => ({ state: "signed-out" })),
@@ -25449,7 +25560,7 @@ async function sessionStartMessages(update = () => checkForUpdate(getVersion(), 
     organizations().catch(() => null)
   ]);
   const moved = await defaultWorkspace(connected).catch(() => null);
-  const list = connected.state === "connected" ? await workspaces().catch(() => null) : null;
+  const [list, open2] = connected.state === "connected" ? await Promise.all([workspaces().catch(() => null), openGaps().catch(() => null)]) : [null, null];
   const link = await signIn(connected).catch(() => null);
   messages.push(describeConnection(connected, orgs, list, link));
   if (moved) messages.push(moved);
@@ -25457,6 +25568,8 @@ async function sessionStartMessages(update = () => checkForUpdate(getVersion(), 
   if (otherWorkspaces) messages.push(otherWorkspaces);
   const others = describeOrganizations(orgs);
   if (others) messages.push(others);
+  const gaps = describeGaps(open2);
+  if (gaps) messages.push(gaps);
   if (available?.updateAvailable) {
     const what = available.staleSameVersion ? `the cached build of v${available.current}` : `v${available.current} \u2192 v${available.latest}`;
     if (available.autoUpdateEnabled) {
@@ -25477,7 +25590,7 @@ async function sessionStartMessages(update = () => checkForUpdate(getVersion(), 
       );
     }
   }
-  return { messages, context: sessionContext(messages, list) };
+  return { messages, context: sessionContext(messages, list, gaps) };
 }
 if (process.env.VITEST === void 0) {
   const telemetry = createTelemetry(
@@ -25508,9 +25621,11 @@ ${messages.join("\n")}`,
 export {
   applyDefaultWorkspace,
   checkConnection,
+  checkOpenGaps,
   checkOrganizations,
   checkWorkspaces,
   describeConnection,
+  describeGaps,
   describeOrganizations,
   describeWorkspaces,
   offerSignIn,

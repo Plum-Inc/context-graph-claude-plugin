@@ -1,14 +1,14 @@
 ---
-description: Write a one-page call prep (a brief) for a meeting with the client from the engagement's ontology, structured by the ten sections of the Discovery Framework (business model, revenue model, funding model, technology model, competitive model, ideal customer profile, point of differentiation, industry trends, org chart, company news), with the open questions to ask first, every line labelled and cited to its file and line, website claims dated and weighed low, and meeting notes read after the files so a note that disagrees with a file is shown as a change to propose rather than as the answer. Reads only. TRIGGER when the user is preparing for a call, meeting, demo, kickoff, review or interview with a client or prospect, or says 'prep me for', 'brief me on', 'what should I ask on the call', 'call prep', 'before my meeting with', 'one-pager on the client'. SKIP when the user wants to read or search the ontology with no meeting in view (use /plum:learn), to write what a meeting said into the ontology (use /plum:improve ingest), to start or steer the discovery agent (use /plum:discovery), or is not signed in yet (use /plum:setup).
+description: Write a one-page call prep (a brief) for a meeting with the client from the engagement's ontology, structured by the ten sections of the Discovery Framework (business model, revenue model, funding model, technology model, competitive model, ideal customer profile, point of differentiation, industry trends, org chart, company news), with the open questions to ask first, every line labelled and cited to its file and line, website claims dated and weighed low, and meeting notes read after the files so a note that disagrees with a file is shown as a change to propose rather than as the answer. Changes no ontology file. TRIGGER when the user is preparing for a call, meeting, demo, kickoff, review or interview with a client or prospect, or says 'prep me for', 'brief me on', 'what should I ask on the call', 'call prep', 'before my meeting with', 'one-pager on the client'. SKIP when the user wants to read or search the ontology with no meeting in view (use /plum:learn), to write what a meeting said into the ontology (use /plum:improve ingest), to start or steer the discovery agent (use /plum:discovery), or is not signed in yet (use /plum:setup).
 argument-hint: "[<meeting, person or topic>]"
-allowed-tools: ["Bash", "AskUserQuestion", "Read", "Write", "mcp__plugin_plum_Plum__list_ontology_files", "mcp__plugin_plum_Plum__get_ontology_file", "mcp__plugin_plum_Plum__search_ontology", "mcp__plugin_plum_Plum__exec_bash", "mcp__plugin_plum_Plum__list_meetings", "mcp__plugin_plum_Plum__get_meeting", "mcp__plugin_plum_Plum__search_meetings", "mcp__plugin_plum_Plum__resolve_person", "mcp__plugin_plum_Plum__list_granola_notes", "mcp__plugin_plum_Plum__get_granola_note", "mcp__plugin_plum_Plum__search_granola_notes", "mcp__plugin_plum_Plum__whoami", "mcp__plugin_plum_Plum__list_workspaces"]
+allowed-tools: ["Bash", "AskUserQuestion", "Read", "Write", "mcp__plugin_plum_Plum__list_ontology_files", "mcp__plugin_plum_Plum__get_ontology_file", "mcp__plugin_plum_Plum__search_ontology", "mcp__plugin_plum_Plum__exec_bash", "mcp__plugin_plum_Plum__list_meetings", "mcp__plugin_plum_Plum__get_meeting", "mcp__plugin_plum_Plum__search_meetings", "mcp__plugin_plum_Plum__resolve_person", "mcp__plugin_plum_Plum__list_granola_notes", "mcp__plugin_plum_Plum__get_granola_note", "mcp__plugin_plum_Plum__search_granola_notes", "mcp__plugin_plum_Plum__flag_ontology_gap", "mcp__plugin_plum_Plum__list_ontology_gaps", "mcp__plugin_plum_Plum__whoami", "mcp__plugin_plum_Plum__list_workspaces"]
 ---
 
 # plum: Brief for a call
 
 A brief is one page a consultant reads before a call with the client: what the firm already knows about the company, where that knowledge comes from, and what to ask because nobody knows yet. It is written from the ontology, the Markdown repository the team approves changes to, which holds one client per engagement folder; this workspace is one engagement, so the company is the one `AGENT.md` describes. Every statement in a file is labelled confirmed, inferred or unknown, and an unknown is an `**OPEN:**` line naming who could answer. The brief keeps those labels, puts the open lines first, and follows the ten sections of the firm's Discovery Framework in their order, so two briefs for two companies read the same way and nothing needs reordering by hand.
 
-This skill reads. It never proposes a change: what the call teaches goes back through `/plum:improve ingest` afterwards.
+This skill never changes the ontology and never proposes a change: what the call teaches goes back through `/plum:improve ingest` afterwards. It reads, and it records as gaps the facts the brief needed and the files did not have (step 6), so people see which missing facts work keeps needing.
 
 ## Output
 
@@ -95,7 +95,18 @@ unknown
 - **People on the call** comes from the org chart files and the notes' attendees; a title the files do not give stays "title unknown".
 - No narration, no closing summary, no advice beyond the questions. End with the Ontology page link from `pageLink.js --page ontology`.
 
-### 6. Deliver
+### 6. Flag the gaps
+
+The questions under "Ask first" are facts this brief needed and the ontology did not have. Record them before the brief is shown. Recording changes no file and opens no proposal.
+
+1. Call `mcp__plugin_plum_Plum__list_ontology_gaps` once, for the gaps already recorded.
+2. For each `OPEN` line under "Ask first", call `mcp__plugin_plum_Plum__flag_ontology_gap` with `kind` `missing`, `subject` (the fact in a few words), `needed` (what the call needs it for), `skill` `brief`, the file as `path`, the line as the file has it as `line`, and its number from the `grep -n` as `lineNumber`. For each section the brief left "unknown", the same without `line` and `lineNumber`, and with `path` only when the navigation names the file that should hold it.
+3. For each statement under "Since the files" that contradicts a file line, flag the line: `kind` `wrong`, or `out_of_date` when the line was right once; `path`, `line` and `lineNumber` of the file line; `found` (what the file says); `suggestion` (what the note says) and `suggestionSource` (the meeting, its date and where it was said).
+4. When the list already holds the gap, pass its id as `sameAs`, so the count rises on one gap.
+5. At most ten flags a brief, the "Ask first" questions first. Never flag an `OPEN` line the brief did not use: a gap is a fact this work needed, not every unknown in a file.
+6. An answer that starts "Not recorded" is final: do not call again. Add one line to the end of the brief, above the link: "Not recorded as gaps: <the subjects>."
+
+### 7. Deliver
 
 Print the brief in the conversation. When the user asks for a file, write it with `Write` where they say; never into the ontology repository, since a brief is a working document and not an approved file. What the call teaches goes back through `/plum:improve ingest <meeting>` afterwards.
 
